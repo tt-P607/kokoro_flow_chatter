@@ -1,10 +1,7 @@
 """KFC 初始上下文构建。
 
-组装 ``execute()`` 启动时的第一份 LLM 请求：稳定 SYSTEM、动态背景、
-唯一持久 transcript 快照与工具注册。
-
-持久 payload 经 ``add_payload()`` 注入；动态背景由发送视图独立组装，
-不会与真实 USER 合并或进入快照。
+组装稳定 SYSTEM 与工具声明，或原样接回完整快照。
+历史补充仅发生在没有可恢复快照的初始化阶段。
 """
 
 from __future__ import annotations
@@ -13,9 +10,12 @@ from typing import TYPE_CHECKING, Any
 
 from src.app.plugin_system.api.llm_api import ReminderSourceSpec, create_llm_request
 from src.app.plugin_system.api.log_api import get_logger
+from src.app.plugin_system.types import ROLE
 
 from ..context import plan_initial_context, render_initial_context
+from ..context.planner import build_last_mile_payload
 from ..context_budget import KFCContextManager
+from ..snapshot import deserialize_snapshot, serialize_payloads
 
 logger = get_logger("kfc_context_builder")
 
@@ -85,7 +85,7 @@ async def build_initial_request(
         config=config,
         session=session,
     )
-    system_payloads, background_payloads, history_payloads, has_history = await render_initial_context(
+    system_payloads, _, history_payloads, has_history = await render_initial_context(
         chat_stream=chat_stream,
         plan=plan,
         mental_log=session.mental_log,
@@ -102,9 +102,28 @@ async def build_initial_request(
             f"(stream={chatter.stream_id[:8]})"
         )
 
-    context_manager.background_payloads = background_payloads
-    for payload in (*system_payloads, *history_payloads):
-        request.add_payload(payload)
-
-    usable_map = await chatter.inject_usables(request)
+    if system_payloads:
+        system_payloads.append(build_last_mile_payload())
+    request.payloads = [*system_payloads, *history_payloads]
+    if any(payload.role == ROLE.TOOL for payload in request.payloads):
+        declaration_request = create_llm_request(
+            model_set, REQUEST_NAME, stream_id=chatter.stream_id,
+            context_manager=context_manager,
+        )
+        usable_map = await chatter.inject_usables(declaration_request)
+    else:
+        initial_payloads = list(request.payloads)
+        request.payloads = [payload for payload in initial_payloads if payload.role == ROLE.SYSTEM]
+        usable_map = await chatter.inject_usables(request)
+        request.payloads.extend(payload for payload in initial_payloads if payload.role != ROLE.SYSTEM)
+    if session.context_snapshot:
+        snapshot = serialize_payloads(request.payloads)
+        if snapshot != session.context_snapshot:
+            boundary = session.completed_context_length
+            if boundary:
+                completed = deserialize_snapshot(session.context_snapshot[:boundary]) or []
+                added_prefix = len(request.payloads) - len(history_payloads)
+                session.completed_context_length = len(completed) + added_prefix
+            session.context_snapshot = snapshot
+            await chatter.save_session(session)
     return request, usable_map

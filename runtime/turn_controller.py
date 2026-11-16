@@ -366,34 +366,8 @@ def _append_or_merge_user_payload(
     *,
     allow_merge: bool,
 ) -> None:
-    """追加 USER payload；末尾已是纯文本 USER 时合并进去。
-
-    合并可避免"打断后重来"或"超时叠加"场景在链尾堆出多条连续 USER。
-    含媒体的 payload 保留对象身份，由当前回合处理音频合并。
-    """
-    new_text = _extract_text(payload)
-    if not allow_merge:
-        response.payloads.append(payload)
-        return
-    if not new_text:
-        response.add_payload(payload)
-        return
-
-    payloads = response.payloads
-    if not payloads or payloads[-1].role != ROLE.USER:
-        response.add_payload(payload)
-        return
-
-    last_content = payloads[-1].content
-    if not isinstance(last_content, list) or not last_content:
-        response.add_payload(payload)
-        return
-    if not isinstance(last_content[-1], Text):
-        response.add_payload(payload)
-        return
-
-    last_content[-1] = Text(f"{last_content[-1].text}\n{new_text}")
-    logger.debug("已把新 USER 内容合并进链尾 payload")
+    """保留真实输入边界，不改写上一条 User；通话音频由专职流程合并。"""
+    response.add_payload(payload, position=len(response.payloads))
 
 
 def _extract_text(payload: LLMPayload) -> str:

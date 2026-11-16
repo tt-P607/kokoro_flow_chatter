@@ -71,6 +71,7 @@ def _normalize_contribution(raw: Any) -> ContextContribution | None:
         owner=cast(ContextOwner, owner if owner in _VALID_OWNERS else _DEFAULT_OWNER),
         priority=priority,
         content=content,
+        persist_with_user=raw.get("persist_with_user") is True,
     )
 
 

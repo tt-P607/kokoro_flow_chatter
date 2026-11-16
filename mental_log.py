@@ -3,9 +3,7 @@
 ``MentalLogEntry`` 记录活动流中的单个事件节点；``MentalLog`` 作为容器
 负责条目的追加、去重、上限裁剪与序列化。
 
-活动流的渲染不在本模块内完成——融合叙事由
-``context.sources.history_source.build_fused_narrative()`` 按时间线
-与聊天记录交织后统一产出。
+活动流独立持久化，不作为普通续聊的滚动背景插入原话链。
 """
 
 from __future__ import annotations

@@ -108,6 +108,14 @@ KFC_SYSTEM_PROMPT = """<existence_logic>
 {reply_mode_instruction}
 </tool_usage>
 
+<transport_context>
+- 对话：{stream_name}
+- 平台：{platform}
+- 聊天类型：{chat_type}
+- 我在这里的昵称：{platform_name}
+- 我的平台 ID：{bot_id}
+</transport_context>
+
 <stable_context>
 {mental_log_hint}
 {scene_state_info}

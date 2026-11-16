@@ -18,7 +18,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -116,7 +116,7 @@ def _assistant(text: str) -> LLMPayload:
 
 def _state() -> _LoopState:
     """构造一个未绑定摘要同步器的循环状态。"""
-    return _LoopState(summary=cast(Any, None))
+    return _LoopState()
 
 
 def _config(**overrides: Any) -> KFCConfig:
@@ -828,13 +828,6 @@ class _OrchestratorHarness:
                 is_final_timeout=False,
             )
 
-        class _FakeSummary:
-            def __init__(self, *args: Any) -> None:
-                """忽略参数。"""
-
-            def sync_if_changed(self, *args: Any) -> None:
-                """测试中无需同步摘要。"""
-
         class _FakeTimeoutService:
             def __init__(self, *args: Any) -> None:
                 """忽略参数。"""
@@ -850,7 +843,6 @@ class _OrchestratorHarness:
         monkeypatch.setattr(
             module, "build_initial_request", _fake_build_initial_request
         )
-        monkeypatch.setattr(module, "SummarySynchronizer", _FakeSummary)
         monkeypatch.setattr(
             module.SummaryService, "maybe_schedule_compression", lambda *a, **k: False
         )
@@ -860,9 +852,6 @@ class _OrchestratorHarness:
 
         monkeypatch.setattr(module, "rotate_if_needed", _no_rotation)
         monkeypatch.setattr(module, "prepare_turn_input", _prepare_turn_input)
-        monkeypatch.setattr(
-            module, "build_last_mile_payload", lambda: _user("[last-mile]")
-        )
         monkeypatch.setattr(
             module, "heal_orphan_tool_results", lambda *a, **k: None
         )
@@ -924,11 +913,12 @@ async def test_fixed_three_retries_then_stop(
     assert isinstance(harness.signals[0], Stop)
     assert harness.signals[0].time == 0
 
-    # 未进入决策层，未提交任何 planning / 快照
     assert harness.decisions == []
     assert harness.committed == []
     assert harness.session.bot_planning == []
-    assert harness.session.context_snapshot is None
+    assert harness.session.context_snapshot == [
+        {"role": "user", "content": [{"type": "text", "text": "用户真实消息"}]}
+    ]
 
     # 守卫在每次模型生成后各检查一次，序号从 0 递增到固定上限
     assert harness.guard_retries == list(range(_GUARD_MAX_RETRIES + 1))

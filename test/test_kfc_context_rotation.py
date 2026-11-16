@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -40,13 +41,48 @@ from src.core.prompt.template import PromptTemplate  # noqa: E402
 
 
 @pytest.mark.asyncio
-async def test_request_view_sends_background_without_persisting_it(
+async def test_snapshot_resume_keeps_prefix_without_rolling_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """恢复请求直接接回旧前缀，不重新生成背景或融合时间线。"""
+    narrative = SimpleNamespace(calls=0)
+
+    def build_narrative(*args: Any) -> str:
+        """记录不应在快照恢复时发生的历史渲染。"""
+        narrative.calls += 1
+        return "rolling-background"
+
+    async def build_system(*args: Any) -> str:
+        """提供与已保存提示不同的当前系统提示。"""
+        return "fresh-system"
+
+    monkeypatch.setattr(renderer, "build_recent_chat_history", build_narrative)
+    snapshot = [
+        {"role": "system", "content": [{"type": "text", "text": "saved-system"}]},
+        {"role": "user", "content": [{"type": "text", "text": "saved-input"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "saved-answer"}]},
+    ]
+    system, background, history, restored = await renderer.render_initial_context(
+        chat_stream=cast(Any, SimpleNamespace(stream_name="example")),
+        plan=InitialContextPlan(system_extra_vars={}, history_summary="existing-diary"),
+        mental_log=None,
+        serialized_context_snapshot=snapshot,
+        build_system_prompt_fn=build_system,
+    )
+    assert restored
+    assert background == []
+    assert narrative.calls == 0
+    assert [part.text for payload in [*system, *history] for part in payload.content] == [
+        "saved-system", "saved-input", "saved-answer",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_request_view_appends_transients_without_background(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """实际请求追加与发送视图保留首条原话，但不保存背景和注入。"""
-    manager = context_budget.KFCContextManager(background_payloads=[
-        LLMPayload(ROLE.USER, Text("background only"))
-    ])
+    manager = context_budget.KFCContextManager()
     request = LLMRequest(
         cast(Any, [{"model_identifier": "gpt-4", "max_context": 1000}]),
         request_name="test", context_manager=manager,
@@ -66,10 +102,10 @@ async def test_request_view_sends_background_without_persisting_it(
     monkeypatch.setattr(LLMRequest, "send", send)
     result = await build_request_view(request, [transient]).send()
     assert [payload.role for payload in request.payloads] == [ROLE.SYSTEM, ROLE.USER, ROLE.USER]
-    assert "background only" in str(outgoing)
+    assert "background only" not in str(outgoing)
     assert "request only" in str(outgoing)
     snapshot = serialize_payloads(result.payloads)
-    assert [entry["role"] for entry in snapshot] == ["user", "user", "assistant"]
+    assert [entry["role"] for entry in snapshot] == ["system", "user", "user", "assistant"]
     assert "real user text" in str(snapshot)
     assert "second user text" in str(snapshot)
     assert "background only" not in str(snapshot)
@@ -81,7 +117,7 @@ async def test_request_view_sends_background_without_persisting_it(
 async def test_rotation_threshold_without_completed_round(
     monkeypatch: pytest.MonkeyPatch, tokens: int,
 ) -> None:
-    """80% 无旧回合时继续；预算包括独立背景，只有真超限才拒绝。"""
+    """80% 无旧回合时继续；预算包括当前输入与临时提示，真超限才拒绝。"""
     monkeypatch.setattr(
         context_budget, "count_payload_tokens",
         lambda payloads, **kwargs: sum(
@@ -91,11 +127,9 @@ async def test_rotation_threshold_without_completed_round(
     )
     response = LLMRequest(
         cast(Any, [{"model_identifier": "gpt-4", "max_context": 100}]),
-        context_manager=context_budget.KFCContextManager(background_payloads=[
-            LLMPayload(ROLE.USER, Text("b" * (tokens - 35)))
-        ]),
+        context_manager=context_budget.KFCContextManager(),
     )
-    response.add_payload(LLMPayload(ROLE.USER, Text("u" * 10)))
+    response.add_payload(LLMPayload(ROLE.USER, Text("u" * (tokens - 25))))
     session = KFCSession(user_id="user", stream_id="stream")
     session.context_snapshot = serialize_payloads(response.payloads)
     before = copy.deepcopy(session.context_to_dict())
@@ -106,7 +140,7 @@ async def test_rotation_threshold_without_completed_round(
         [LLMPayload(ROLE.USER, Text("t" * 25))],
     )
     if tokens > 100:
-        with pytest.raises(ValueError, match="动态背景=.*当前对话=.*临时注入="):
+        with pytest.raises(ValueError, match="当前对话=.*临时注入="):
             await operation
     else:
         actual, tools, rotated = await operation
@@ -515,12 +549,13 @@ async def test_initial_request_preserves_first_real_user(
         ),
     )
     request, _ = await context_builder.build_initial_request(
-        cast(Any, SimpleNamespace(stream_id="stream", inject_usables=inject_usables)),
+        cast(Any, SimpleNamespace(stream_id="stream", inject_usables=inject_usables, save_session=AsyncMock())),
         cast(Any, stream), KFCConfig(), session,
         [{"model_identifier": "gpt-4", "max_context": 1000}],
     )
-    assert serialize_payloads(request.payloads) == snapshot
-    assert session.context_snapshot == snapshot
+    assert serialize_payloads(request.payloads)[2:] == snapshot
+    assert request.payloads[0] == LLMPayload(ROLE.SYSTEM, Text("stable policy"))
+    assert session.context_snapshot == serialize_payloads(request.payloads)
 
 
 def test_initial_diary_history_uses_three_day_window() -> None:
@@ -625,7 +660,8 @@ async def test_diary_template_renders_persona_without_chat_tool_rules(
     )
     prompt_modules.register_kfc_prompts()
     stream = cast(Any, SimpleNamespace(
-        platform="qq", chat_type="private", bot_id="bot", stream_id="test"
+        platform="qq", chat_type="private", bot_id="bot", stream_id="test",
+        stream_name="测试对话", bot_nickname="测试昵称",
     ))
     diary = await renderer.build_diary_system_prompt(stream)
     chat = await renderer.build_system_prompt(stream)
@@ -640,6 +676,11 @@ async def test_diary_template_renders_persona_without_chat_tool_rules(
     assert "严禁在文本区域输出任何内容" not in diary
     assert "action-kfc_reply" not in diary
     assert "严禁在文本区域输出任何内容" in chat
+    assert "<transport_context>" not in diary
+    assert (
+        "<transport_context>\n- 对话：测试对话\n- 平台：qq\n- 聊天类型：private\n"
+        "- 我在这里的昵称：测试昵称\n- 我的平台 ID：bot\n</transport_context>"
+    ) in chat
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,6 @@
 - ``context_builder``：构建初始请求
 - ``turn_controller``：准备回合输入、提交回合决策
 - ``payload_hygiene``：发送前清理上下文链
-- ``summary_sync``：热更新后台生成的记忆摘要
 - ``input_status``：上报「正在输入」
 - ``interrupt_controller``：可打断的 LLM 调用
 
@@ -27,7 +26,6 @@ from src.app.plugin_system.base import Failure, Stop, Success, Wait
 from src.app.plugin_system.types import ROLE, LLMPayload, Text
 from src.kernel.concurrency import get_watchdog
 
-from ..context.planner import build_last_mile_payload
 from ..debug.log_formatter import log_kfc_result
 from ..execution import run_decision
 from ..protocol.response_normalizer import normalize_response
@@ -41,7 +39,6 @@ from .input_status import InputStatusReporter
 from .model_setup import resolve_model_set
 from .payload_hygiene import heal_orphan_tool_results
 from .request_view import build_request_view
-from .summary_sync import SummarySynchronizer
 from .turn_controller import (
     _with_voice_call_context,
     commit_turn_decision,
@@ -141,12 +138,11 @@ async def execute_orchestrator(
         response, usable_map = await build_initial_request(
             chatter, chat_stream, config, session, model_set
         )
-        state = _LoopState(summary=SummarySynchronizer(session.history_summary))
+        state = _LoopState()
         while True:
             SummaryService.maybe_schedule_compression(
                 session, config, chat_stream, session_store=chatter.session_store
             )
-            state.summary.sync_if_changed(response, chat_stream, session.history_summary)
             heal_orphan_tool_results(response, where="loop-top")
 
             turn_input = await prepare_turn_input(
@@ -178,20 +174,17 @@ async def execute_orchestrator(
                 # 新一轮真实输入开启新的守卫重试预算
                 state.guard_retry_count = 0
                 state.guard_retry_payload = None
-                merged_voice = state.pending_voice.merge(
+                state.pending_voice.merge(
                     response, turn_input.persistent_user_payload, turn_input.unread_msgs
                 )
-                if merged_voice:
-                    snapshot = capture_snapshot(response.payloads)
-                    changed = snapshot != session.context_snapshot
-                    session.context_snapshot = snapshot
-                else:
-                    changed = session.append_context_entries([turn_input.persistent_user_payload])
+                snapshot = capture_snapshot(response.payloads)
+                changed = snapshot != session.context_snapshot
+                session.context_snapshot = snapshot
                 if changed:
                     await chatter.save_session(session)
 
             unread_msgs = turn_input.unread_msgs
-            transient_payloads: list[LLMPayload] = [build_last_mile_payload()]
+            transient_payloads: list[LLMPayload] = []
             if turn_input.request_only_payload is not None:
                 transient_payloads.append(turn_input.request_only_payload)
             if turn_input.extra_payload is not None:
@@ -217,7 +210,6 @@ async def execute_orchestrator(
                 return
             if rotated:
                 usable_map = rebuilt_usables
-                state.summary = SummarySynchronizer(session.history_summary)
                 SummaryService.maybe_schedule_compression(
                     session, config, chat_stream, session_store=chatter.session_store
                 )
@@ -345,30 +337,33 @@ async def execute_orchestrator(
             state.is_final_timeout = turn_control.is_final_timeout
 
             if turn_control.has_pending_tool_results:
-                if decision.has_failed_tool and _exceeded_retry_limit(config, state):
-                    yield Stop(0)
-                    return
                 state.has_pending_tool_results = True
 
-            # 回合闭合点：无待消化工具结果时，主链已含本轮完整 bot 输出
-            # （推理 + 正文 + 工具调用 + 回执）且工具段必然闭合，捕获无损快照。
-            if not turn_control.has_pending_tool_results:
-                snapshot = capture_snapshot(response.payloads)
-                if snapshot is not None:
-                    previous_snapshot = session.context_snapshot
-                    previous_completed_length = session.completed_context_length
-                    previous_round_count = session.compress_round_count
-                    session.context_snapshot = snapshot
+            snapshot = capture_snapshot(response.payloads)
+            if snapshot is not None:
+                previous_snapshot = session.context_snapshot
+                previous_completed_length = session.completed_context_length
+                previous_round_count = session.compress_round_count
+                session.context_snapshot = snapshot
+                if not turn_control.has_pending_tool_results:
                     session.completed_context_length = len(snapshot)
                     if decision.has_meaningful_action:
                         session.compress_round_count += 1
-                    try:
-                        await chatter.save_session(session)
-                    except BaseException:
-                        session.context_snapshot = previous_snapshot
-                        session.completed_context_length = previous_completed_length
-                        session.compress_round_count = previous_round_count
-                        raise
+                try:
+                    await chatter.save_session(session)
+                except BaseException:
+                    session.context_snapshot = previous_snapshot
+                    session.completed_context_length = previous_completed_length
+                    session.compress_round_count = previous_round_count
+                    raise
+
+            if (
+                turn_control.has_pending_tool_results
+                and decision.has_failed_tool
+                and _exceeded_retry_limit(config, state)
+            ):
+                yield Stop(0)
+                return
 
             if turn_control.next_signal is not None:
                 yield turn_control.next_signal
@@ -396,12 +391,10 @@ class _LoopState:
         "pending_voice",
         "plain_text_reminders",
         "plain_text_retry_count",
-        "summary",
     )
 
-    def __init__(self, summary: SummarySynchronizer) -> None:
+    def __init__(self) -> None:
         """初始化循环状态。"""
-        self.summary = summary
         self.has_pending_tool_results = False
         self.is_final_timeout = False
         self.plain_text_retry_count = 0

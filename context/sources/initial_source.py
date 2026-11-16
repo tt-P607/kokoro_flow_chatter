@@ -1,7 +1,7 @@
 """KFC 初始上下文 source。
 
 从配置与会话状态中提取 ``execute()`` 启动所需的系统模板变量、
-近期记忆摘要与融合叙事截断点。
+近期记忆摘要。
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def build_initial_context_plan(
         session: 当前会话。
 
     Returns:
-        InitialContextPlan: 系统模板变量与动态记忆摘要。
+        InitialContextPlan: 系统模板变量与初始化记忆摘要。
     """
     _ = chat_stream
     from ...prompts.templates import KFC_REPLY_MODE_TOOL_CALLING

@@ -4,9 +4,8 @@
 但这些内容不应污染长期维持的 ``response`` 链。``RequestView`` 以视图
 方式承载「主链 + 临时 payload」，发送后只把持久部分回写主链。
 
-之所以不能简单地 append/pop：框架的 context manager 会在发送时向 USER
-payload 注入 system_reminder 前缀，按索引切掉临时项并不能还原被修改的
-持久 payload，必须用发送前的快照覆盖回去。
+发送前处理可能重建 USER 外层对象。临时项按对象或原始内容段识别，
+不依赖固定索引，也不剥离真实 User 上的媒体、提醒和持久贡献。
 """
 
 from __future__ import annotations
@@ -18,8 +17,6 @@ from src.app.plugin_system.types import LLMPayload, ROLE, Text
 from src.kernel.llm.context_structure import validate_payload_sequence
 from src.kernel.llm.exceptions import LLMContextError
 from src.kernel.llm.request import LLMRequest
-
-from ..context_budget import KFCContextManager
 
 CONTINUATION_BOUNDARY_TEXT = "（会话继续）"
 
@@ -35,7 +32,7 @@ class RequestView:
     """本次实际发送的完整 payload 列表（主链 + 临时项）。"""
 
     transient_payloads: list[LLMPayload] = field(default_factory=list)
-    """背景与本轮注入的对象身份，发送后不回写主链。"""
+    """本轮临时注入，发送后不回写主链。"""
 
     async def send(
         self,
@@ -63,6 +60,9 @@ class RequestView:
             request_name=upper.request_name,
             meta_data=dict(upper.meta_data),
             context_manager=self.source.context_manager,
+            policy=getattr(upper, "policy", None),
+            clients=getattr(upper, "clients", None),
+            enable_metrics=getattr(upper, "enable_metrics", True),
         )
         request.payloads = list(self.payloads)
 
@@ -108,21 +108,11 @@ def build_request_view(
         RequestView: 发送视图。
     """
     payloads = list(response.payloads)
-    context_manager = getattr(response, "context_manager", None)
-    background = (
-        context_manager.background_payloads
-        if isinstance(context_manager, KFCContextManager) else []
-    )
-    first_user = next(
-        (index for index, payload in enumerate(payloads) if payload.role == ROLE.USER),
-        len(payloads),
-    )
-    payloads[first_user:first_user] = background
     extras = transient_payloads or []
     payloads.extend(extras)
     return RequestView(
         source=response, payloads=payloads,
-        transient_payloads=[*background, *extras],
+        transient_payloads=list(extras),
     )
 
 
@@ -137,8 +127,8 @@ def _without_transient_payloads(
     Args:
         payloads: 发送后的完整 payload 列表。
         source_payloads: 发送前的主链快照。
-        transient_payloads: 本次追加的临时 payload；用于在发送前裁剪后仍
-            能按身份区分临时输入与新输出。
+        transient_payloads: 本次追加的临时 payload；发送前处理重建外层
+            对象后仍可依据原始内容段区分临时输入与新输出。
 
     Returns:
         list[LLMPayload]: 应回写主链的持久 payload 列表。
@@ -150,7 +140,13 @@ def _without_transient_payloads(
     removed_transient_user = False
 
     for payload in payloads:
-        if id(payload) in transient_identities:
+        is_transient = id(payload) in transient_identities or any(
+            payload.role == transient.role
+            and bool(transient.content)
+            and all(any(part is candidate for candidate in payload.content) for part in transient.content)
+            for transient in transient_payloads
+        )
+        if is_transient:
             removed_transient_user = removed_transient_user or payload.role == ROLE.USER
             continue
 

@@ -97,11 +97,9 @@ def _check_request_budget(
         payload for payload in response.payloads
         if payload.role not in {ROLE.SYSTEM, ROLE.TOOL}
     ]
-    background = build_request_view(response).transient_payloads
     raise ValueError(
         f"KFC 请求超出模型预算：{tokens} > {budget}"
         f"（系统与工具={payload_tokens(pinned, model_set)}，"
-        f"动态背景={payload_tokens(background, model_set)}，"
         f"当前对话={payload_tokens(dialogue, model_set)}，"
         f"临时注入={payload_tokens(transient_payloads, model_set)}）"
     )

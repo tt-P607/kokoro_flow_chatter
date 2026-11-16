@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -95,7 +95,7 @@ def _response(*, with_call: bool = True) -> _FakeResponse:
 
 def _state() -> _LoopState:
     """构造一个未绑定摘要同步器的循环状态。"""
-    return _LoopState(summary=cast(Any, None))
+    return _LoopState()
 
 
 def _config(**overrides: Any) -> KFCConfig:

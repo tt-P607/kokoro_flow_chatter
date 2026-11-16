@@ -6,7 +6,7 @@
 - ``model_setup`` / ``context_builder``：启动前的模型与上下文准备
 - ``turn_controller``：单轮的输入准备与决策提交
 - ``phase_machine`` / ``unread_policy``：相位与未读消息的判定规则
-- ``payload_hygiene`` / ``summary_sync``：上下文链的清理与热更新
+- ``payload_hygiene``：上下文链的结构清理
 - ``request_view`` / ``interrupt_controller`` / ``input_status``：发送侧能力
 """
 

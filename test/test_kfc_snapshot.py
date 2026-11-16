@@ -83,16 +83,15 @@ def test_serialize_round_trip_preserves_all_parts() -> None:
         part for part in restored[2].content if isinstance(part, ToolResult)
     ]
     assert len(tool_results) == 1
-    # dict 值在快照中被 JSON 序列化为字符串，恢复后保持文本语义
-    assert '"ok": true' in str(tool_results[0].value)
+    assert tool_results[0].value == {"ok": True}
     assert tool_results[0].call_id == "c1"
     assert any(isinstance(part, Image) for part in restored[3].content)
     audio = next(part for part in restored[3].content if isinstance(part, Audio))
     assert audio.format == "mp3"
 
 
-def test_serialize_skips_system_and_tool_roles() -> None:
-    """SYSTEM / TOOL 声明不应进入快照。"""
+def test_serialize_preserves_system_and_tool_roles() -> None:
+    """SYSTEM / TOOL 稳定前缀与真实输入一起保留。"""
     entries = serialize_payloads(
         [
             LLMPayload(ROLE.SYSTEM, Text("系统提示")),
@@ -100,12 +99,11 @@ def test_serialize_skips_system_and_tool_roles() -> None:
             LLMPayload(ROLE.USER, Text("真实消息")),
         ]
     )
-    assert len(entries) == 1
-    assert entries[0]["role"] == ROLE.USER.value
+    assert [entry["role"] for entry in entries] == ["system", "tool", "user"]
 
 
-def test_serialize_strips_system_reminder_from_user() -> None:
-    """user 文本中的 system_reminder 块应被剥离。"""
+def test_serialize_preserves_system_reminder_in_user() -> None:
+    """混有提醒的 User 正文原样保存。"""
     entries = serialize_payloads(
         [
             LLMPayload(
@@ -115,14 +113,60 @@ def test_serialize_strips_system_reminder_from_user() -> None:
         ]
     )
     parts = entries[0]["content"]
-    assert all("system_reminder" not in str(part.get("text", "")) for part in parts)
     text = "".join(str(part.get("text", "")) for part in parts)
-    assert "真实内容" in text
+    assert text == "<system_reminder>\n提示内容\n</system_reminder>\n真实内容"
+
+
+def test_legacy_background_deduplication_keeps_mixed_content() -> None:
+    """六份相同旧背景只留一份，混合内容、媒体及闪回不被删除。"""
+    background = Text("【动态背景】\n\n以下为融合了聊天记录与你内心活动的时间线：\n[2026-01-01 12:00:00] 用户说：旧消息")
+    flashback = Text("<system_reminder>\n[engram_memory_flashback_example]\nold-body\n</system_reminder>")
+    mixed = Text(background.text + "\n真实原话，没有时间线前缀")
+    payloads = [LLMPayload(ROLE.USER, background) for _ in range(5)]
+    payloads.append(LLMPayload(ROLE.USER, [background, Image("aGVsbG8="), Text("real-input"), flashback, mixed]))
+    restored = deserialize_snapshot(capture_snapshot(payloads))
+    assert restored is not None
+    assert [payload.content for payload in restored] == [[background], [Image("aGVsbG8="), Text("real-input"), flashback, mixed]]
+
+
+def test_snapshot_roundtrip_preserves_tool_schema_and_attachments() -> None:
+    """声明与回执附件不被降级为文本或丢弃。"""
+    class SyntheticTool:
+        """提供离线工具 schema。"""
+
+        @staticmethod
+        def to_schema() -> dict[str, object]:
+            """返回稳定的合成声明。"""
+            return {"type": "function", "function": {"name": "synthetic_tool", "parameters": {"type": "object"}}}
+
+    payloads = [
+        LLMPayload(ROLE.SYSTEM, Text("system")), LLMPayload(ROLE.TOOL, SyntheticTool),
+        LLMPayload(ROLE.USER, Text("input")),
+        LLMPayload(ROLE.ASSISTANT, ToolCall("call", "synthetic_tool", {})),
+        LLMPayload(ROLE.TOOL_RESULT, ToolResult({"done": [1, 2]}, call_id="call", attachments=(Image("aGVsbG8="),))),
+    ]
+    restored = deserialize_snapshot(capture_snapshot(payloads))
+    assert restored is not None
+    assert restored[1].content[0].to_schema() == SyntheticTool.to_schema()
+    assert restored[4].content == payloads[4].content
 
 
 def test_capture_snapshot_none_on_empty() -> None:
     """无可捕获内容时返回 None。"""
     assert capture_snapshot([]) is None
+
+
+def test_round_trip_preserves_empty_text_and_reminder_verbatim() -> None:
+    """空文本、提醒与闪回原文逐 part 原样往返。"""
+    texts = ["", "  <system_reminder>\n原始提醒\n</system_reminder>\n", "\n闪回原文  "]
+    snapshot = capture_snapshot([LLMPayload(ROLE.USER, [Text(text) for text in texts])])
+
+    assert snapshot == [
+        {"role": "user", "content": [{"type": "text", "text": text} for text in texts]}
+    ]
+    restored = deserialize_snapshot(snapshot)
+    assert restored is not None
+    assert [part.text for part in restored[0].content if isinstance(part, Text)] == texts
 
 
 def test_capture_snapshot_keeps_user_head() -> None:

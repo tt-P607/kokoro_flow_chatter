@@ -23,10 +23,9 @@ from plugins.kokoro_flow_chatter.context.renderer import (  # noqa: E402
     render_turn_contributions,
 )
 from plugins.kokoro_flow_chatter.context.sources.history_source import (  # noqa: E402
-    build_channel_payload,
     build_current_time_payload,
-    build_fused_narrative,
     build_history_summary_payload,
+    build_recent_chat_history,
 )
 from plugins.kokoro_flow_chatter.context.sources.memo_source import (  # noqa: E402
     build_memo_contribution,
@@ -827,7 +826,7 @@ async def test_run_decision_converges_call_list_to_decision() -> None:
 
 
 def test_history_source_payload_builders() -> None:
-    """摘要、时间与通道 payload 的分支应可预测。"""
+    """摘要和时间 payload 的分支应可预测。"""
     import datetime
 
     named_stream = cast(
@@ -851,27 +850,8 @@ def test_history_source_payload_builders() -> None:
     assert time_payload.role == ROLE.USER
     assert _text_of(time_payload) == "当前时间：2026-05-09 22:00"
 
-    channel_payload = build_channel_payload(
-        cast(
-            Any,
-            SimpleNamespace(
-                platform="qq",
-                chat_type="private",
-                bot_id="42",
-                bot_nickname="狐狐",
-                stream_name="言柒",
-            ),
-        )
-    )
-    assert channel_payload.role == ROLE.USER
-    assert "聊天平台：qq" in _text_of(channel_payload)
-    assert "ID 42" in _text_of(channel_payload)
-
-
-def test_build_fused_narrative_interleaves_messages_and_thoughts() -> None:
-    """融合叙事应把消息与内心活动按时间线交织。"""
-    from plugins.kokoro_flow_chatter.models import KFCEventType
-
+def test_recent_chat_history_keeps_message_order_and_time_window() -> None:
+    """初始化历史按时间范围保留真实消息，不混入心理活动。"""
     messages = [
         SimpleNamespace(
             time="bad", sender_name="A", sender_id="u", message_id="m0",
@@ -894,36 +874,26 @@ def test_build_fused_narrative_interleaves_messages_and_thoughts() -> None:
             processed_plain_text="",
         ),
     ]
-    mental_log = SimpleNamespace(
-        entries=[
-            SimpleNamespace(
-                timestamp=2.5, event_type=KFCEventType.BOT_PLANNING, thought="想到你"
-            ),
-            SimpleNamespace(
-                timestamp=3.5, event_type=KFCEventType.USER_MESSAGE, thought="忽略"
-            ),
-            SimpleNamespace(
-                timestamp="bad", event_type=KFCEventType.BOT_PLANNING, thought="坏时间"
-            ),
-        ]
-    )
     stream = cast(
         Any,
         SimpleNamespace(bot_id="bot", context=SimpleNamespace(history_messages=messages)),
     )
 
-    narrative = build_fused_narrative(stream, cast(Any, mental_log), before_ts=4.0)
+    narrative = build_recent_chat_history(stream, since_ts=0.0, before_ts=4.0)
 
     assert "A [消息id:m1]说：早期" in narrative
     assert "你回复：机器人" in narrative
     assert "你回复：动作回复" in narrative
-    assert "（你的内心：想到你）" in narrative
-    assert "坏时间" not in narrative
+    assert "你的内心" not in narrative
+    assert "忽略" not in narrative
+    filtered = build_recent_chat_history(stream, since_ts=2.0, before_ts=3.0)
+    assert "你回复：机器人" in filtered
+    assert "早期" not in filtered and "动作回复" not in filtered
 
     empty_stream = cast(
         Any, SimpleNamespace(bot_id="bot", context=SimpleNamespace(history_messages=[]))
     )
-    assert build_fused_narrative(empty_stream, None) == ""
+    assert build_recent_chat_history(empty_stream, 0.0, float("inf")) == ""
 
 
 @pytest.mark.asyncio
@@ -931,7 +901,7 @@ def test_build_fused_narrative_interleaves_messages_and_thoughts() -> None:
 async def test_initial_context_includes_framework_history_with_or_without_snapshot(
     with_snapshot: bool,
 ) -> None:
-    """框架限制后的历史消息在冷启动及恢复快照时均进入动态背景。"""
+    """无快照时补历史一次，有快照时只恢复已保存内容。"""
     chat_stream = cast(Any, SimpleNamespace(
         stream_name="对方",
         platform="qq",
@@ -965,12 +935,10 @@ async def test_initial_context_includes_framework_history_with_or_without_snapsh
         build_system_prompt_fn=_system_prompt,
     )
 
-    assert "框架保留的历史原话" in _text_of(background_payloads[0])
-    assert "框架保留的历史回复" in _text_of(background_payloads[0])
-    assert "已有日记" in _text_of(background_payloads[0])
+    assert background_payloads == []
     assert "框架保留的历史原话" not in _text_of(system_payloads[0])
     assert has_history is with_snapshot
-    assert len(history_payloads) == (1 if with_snapshot else 0)
+    assert len(history_payloads) == 1
     if with_snapshot:
         assert _text_of(history_payloads[0]) == "快照中的活动原话"
 
@@ -982,7 +950,10 @@ async def test_initial_context_includes_framework_history_with_or_without_snapsh
         assert "快照中的活动原话" in str(captured)
         assert "框架保留的历史原话" not in str(captured)
     else:
-        assert captured is None
+        assert captured is not None
+        assert "框架保留的历史原话" in str(captured)
+        assert "框架保留的历史回复" in str(captured)
+        assert "已有日记" in str(captured)
 
 
 @pytest.mark.asyncio
@@ -1025,10 +996,7 @@ async def test_initial_context_keeps_dynamic_content_out_of_system() -> None:
         ROLE.USER,
         ROLE.ASSISTANT,
     ]
-    dynamic_text = _text_of(background_payloads[0])
-    assert "近期摘要" in dynamic_text
-    assert "当前时间：" in dynamic_text
-    assert "融合叙事" not in dynamic_text
+    assert background_payloads == []
     assert _text_of(history_payloads[0]) == "旧用户输入"
     assert has_history is True
 
@@ -1046,7 +1014,7 @@ async def test_initial_context_keeps_dynamic_content_out_of_system() -> None:
         serialized_context_snapshot=[{"role": "assistant", "content": []}],
         build_system_prompt_fn=_build_system_prompt,
     )
-    assert invalid_history == []
+    assert [_text_of(payload) for payload in invalid_history] == ["【你对言柒的近期记忆】\n近期摘要"]
     assert invalid_has_history is False
 
 

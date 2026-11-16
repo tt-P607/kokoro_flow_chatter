@@ -16,43 +16,52 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any, cast
 
 from src.app.plugin_system.api.log_api import get_logger
 from src.app.plugin_system.types import (
     LLMPayload,
+    LLMUsable,
     ROLE,
     Text,
     ToolCall,
     ToolResult,
 )
 from src.kernel.llm.context_structure import validate_payload_sequence
-from src.kernel.llm.payload import ReasoningText
+from src.kernel.llm.payload import File, ReasoningText
 
 logger = get_logger("kfc_snapshot")
 
-#: 反序列化时跳过、由框架重新构建的固定角色。
-_SKIP_ROLES = {ROLE.SYSTEM, ROLE.TOOL}
-
-#: 匹配 user 文本中框架动态注入的 system_reminder 块（含标签本身）。
-_SYSTEM_REMINDER_RE = re.compile(
-    r"<system_reminder>.*?</system_reminder>",
-    flags=re.DOTALL,
-)
+#: 完整快照可包含的稳定前缀角色。
+_PREFIX_ROLES = {ROLE.SYSTEM, ROLE.TOOL}
 
 #: 媒体类型的类名集合；这些类型的 value 为 base64 字符串，应完整入快照。
 _MEDIA_TYPES = {"Image", "Audio", "Video", "File"}
 
 DYNAMIC_BACKGROUND_MARKER = "【动态背景】"
-"""当前请求动态背景的展示标题，不用于判断持久内容。"""
+"""旧版本背景标题，仅用于兼容恢复。"""
+
+_LEGACY_NARRATIVE_HEADER = "以下为融合了聊天记录与你内心活动的时间线：\n"
+
+
+@dataclass
+class _SnapshotTool:
+    """以快照中的声明实现公开的工具 schema 协议。"""
+
+    schema: dict[str, Any]
+
+    def to_schema(self) -> dict[str, Any]:
+        """返回捕获时工具声明的独立副本。"""
+        return deepcopy(self.schema)
 
 
 def serialize_payloads(payloads: list[Any]) -> list[dict[str, Any]]:
     """把主链 payload 列表序列化为快照条目。
 
-    跳过 SYSTEM / TOOL（恢复时框架重新构建）；user 文本剥离
-    system_reminder 块（框架在每次请求时重新注入）。其余内容逐 part
-    无损转存，保持角色与顺序。
+    包含 SYSTEM / TOOL 稳定前缀，文本与提醒逐 part 原样转存，
+    保持角色与顺序。
 
     Args:
         payloads: 主链 ``response.payloads``。
@@ -64,8 +73,6 @@ def serialize_payloads(payloads: list[Any]) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for payload in payloads or []:
         role = getattr(payload, "role", None)
-        if role in _SKIP_ROLES:
-            continue
         content = getattr(payload, "content", None)
         if not isinstance(content, list):
             content = [content] if content is not None else []
@@ -103,8 +110,10 @@ def deserialize_snapshot(
     if not entries:
         return None
 
-    entries = list(entries)
-    while entries and entries[0].get("role") != ROLE.USER.value:
+    entries = _deduplicate_legacy_background(entries)
+    while entries and entries[0].get("role") not in {
+        ROLE.USER.value, *(role.value for role in _PREFIX_ROLES),
+    }:
         entries.pop(0)
     entries = _drop_unpaired_tail(entries)
     if not entries:
@@ -148,7 +157,7 @@ def _serialize_part(part: Any) -> dict[str, Any] | None:
     """把单个 content part 序列化为字典；不可识别时返回 ``None``。"""
     type_name = type(part).__name__
     if isinstance(part, Text):
-        return {"type": "text", "text": _strip_system_reminders(part.text)}
+        return {"type": "text", "text": part.text}
     if isinstance(part, ReasoningText):
         item: dict[str, Any] = {"type": "reasoning", "text": part.text}
         if part.signature:
@@ -159,16 +168,17 @@ def _serialize_part(part: Any) -> dict[str, Any] | None:
     if isinstance(part, ToolCall):
         return {
             "type": "tool_call",
-            "id": str(part.id or ""),
-            "name": str(part.name or ""),
-            "args": part.args if isinstance(part.args, dict) else str(part.args or ""),
+            "id": part.id,
+            "name": part.name,
+            "args": deepcopy(part.args),
         }
     if isinstance(part, ToolResult):
         return {
             "type": "tool_result",
-            "value": _serialize_tool_result_value(part.value),
-            "call_id": str(part.call_id or ""),
-            "name": str(part.name or ""),
+            "value": deepcopy(part.value),
+            "call_id": part.call_id,
+            "name": part.name,
+            "attachments": [_serialize_part(item) for item in part.attachments],
         }
     if type_name in _MEDIA_TYPES:
         item: dict[str, Any] = {
@@ -182,6 +192,8 @@ def _serialize_part(part: Any) -> dict[str, Any] | None:
         if type_name == "Audio" and audio_format:
             item["format"] = str(audio_format)
         return item
+    if isinstance(part, LLMUsable):
+        return {"type": "tool_schema", "schema": deepcopy(part.to_schema())}
     rendered = _render_unknown_part(part)
     if rendered:
         return {"type": "text", "text": rendered}
@@ -195,9 +207,6 @@ def _deserialize_entry(entry: dict[str, Any]) -> LLMPayload | None:
         role = ROLE(role_name)
     except ValueError:
         return None
-    if role in _SKIP_ROLES:
-        return None
-
     content: list[Any] = []
     for part in entry.get("content", []) or []:
         if not isinstance(part, dict):
@@ -205,8 +214,7 @@ def _deserialize_entry(entry: dict[str, Any]) -> LLMPayload | None:
         part_type = str(part.get("type", "") or "")
         if part_type == "text":
             text = str(part.get("text", "") or "")
-            if text:
-                content.append(Text(text))
+            content.append(Text(text))
         elif part_type == "reasoning":
             text = str(part.get("text", "") or "")
             if text or part.get("redacted_data"):
@@ -228,13 +236,19 @@ def _deserialize_entry(entry: dict[str, Any]) -> LLMPayload | None:
                 )
             )
         elif part_type == "tool_result":
+            attachments = _deserialize_entry({
+                "role": ROLE.USER.value, "content": part.get("attachments", []),
+            })
             content.append(
                 ToolResult(
-                    value=part.get("value", ""),
+                    value=deepcopy(part.get("value", "")),
                     call_id=str(part.get("call_id", "") or "") or None,
                     name=str(part.get("name", "") or "") or None,
+                    attachments=cast(tuple[File, ...], tuple(attachments.content)) if attachments else (),
                 )
             )
+        elif part_type == "tool_schema":
+            content.append(_SnapshotTool(deepcopy(part["schema"])))
         elif part_type in ("image", "audio", "video", "file"):
             media = _deserialize_media(part_type, part)
             if media is not None:
@@ -293,14 +307,37 @@ def _drop_unpaired_tail(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _serialize_tool_result_value(value: Any) -> str:
-    """序列化 ToolResult 的值。"""
-    if isinstance(value, str):
-        return value
-    try:
-        return json.dumps(value, ensure_ascii=False)
-    except Exception:  # noqa: BLE001
-        return _safe_text(value)
+def _deduplicate_legacy_background(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """仅移除旧生成器产生的相同背景段，保留其余内容和原始顺序。"""
+    seen: set[str] = set()
+    cleaned: list[dict[str, Any]] = []
+    heading = f"{DYNAMIC_BACKGROUND_MARKER}\n\n"
+    for entry in entries:
+        if entry.get("role") != ROLE.USER.value:
+            cleaned.append(entry)
+            continue
+        parts: list[dict[str, Any]] = []
+        for part in entry.get("content", []):
+            text = part.get("text", "") if isinstance(part, dict) else ""
+            generated = False
+            if isinstance(text, str) and text.startswith(heading):
+                body = text[len(heading):].rsplit("\n\n---\n\n", 1)[-1]
+                if body.startswith(_LEGACY_NARRATIVE_HEADER):
+                    lines = body[len(_LEGACY_NARRATIVE_HEADER):].splitlines()
+                    generated = bool(lines) and all(
+                        re.match(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] .+", line)
+                        for line in lines
+                    )
+                else:
+                    generated = re.fullmatch(r"当前时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}", body) is not None
+            if generated:
+                if text in seen:
+                    continue
+                seen.add(text)
+            parts.append(part)
+        if parts:
+            cleaned.append({**entry, "content": parts})
+    return cleaned
 
 
 def _deserialize_media(part_type: str, part: dict[str, Any]) -> Any | None:
@@ -322,11 +359,6 @@ def _deserialize_media(part_type: str, part: dict[str, Any]) -> Any | None:
         return File(data)
     except Exception:  # noqa: BLE001
         return None
-
-
-def _strip_system_reminders(text: str) -> str:
-    """剥离 user 文本中的 system_reminder 块。"""
-    return _SYSTEM_REMINDER_RE.sub("", text)
 
 
 def _render_unknown_part(part: Any) -> str:

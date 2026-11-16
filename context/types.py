@@ -22,8 +22,8 @@ class ContextContribution:
     """一条 turn 级上下文贡献。
 
     由第三方插件通过 ``on_prompt_build`` 提交，或由 KFC 内部 source
-    （如备忘录）产出，最终渲染为临时 USER payload 注入本轮请求，
-    不进入持久 transcript。
+    （如备忘录）产出。默认仅注入本次请求；声明 ``persist_with_user``
+    的内容随本轮真实 User 保存，不在工具跟进时重复追加。
     """
 
     source: str
@@ -33,6 +33,9 @@ class ContextContribution:
     priority: int
     content: str | list[Content]
     """纯文本或 kernel 标准 Content parts；列表允许携带 Image 等真实多模态内容。"""
+
+    persist_with_user: bool = False
+    """随本轮真实 User 保存的内容段；未新增 User 的续轮不追加。"""
 
 
 @dataclass(slots=True)
@@ -53,4 +56,4 @@ class InitialContextPlan:
     """注入系统提示词模板的额外变量。"""
 
     history_summary: str = ""
-    """近期记忆摘要；它只是动态背景，不是持久对话历史。"""
+    """近期记忆摘要，仅在初始化或预算轮换时补充。"""

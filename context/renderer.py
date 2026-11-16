@@ -17,12 +17,10 @@ from src.app.plugin_system.types import (
     Text,
 )
 
-from ..snapshot import DYNAMIC_BACKGROUND_MARKER, deserialize_snapshot
+from ..snapshot import deserialize_snapshot
 from .sources.history_source import (
-    build_channel_payload,
-    build_current_time_payload,
-    build_fused_narrative,
     build_history_summary_payload,
+    build_recent_chat_history,
 )
 from .types import ContextContribution, ContextOwner, ContextPlan, InitialContextPlan
 
@@ -95,6 +93,9 @@ async def build_system_prompt(
     template.set("chat_type", str(chat_stream.chat_type or "unknown"))
     template.set("bot_id", chat_stream.bot_id or "")
     template.set("stream_id", chat_stream.stream_id or "")
+    if template_name == _SYSTEM_TEMPLATE_NAME:
+        template.set("stream_name", chat_stream.stream_name or "未知")
+        template.set("platform_name", chat_stream.bot_nickname or "未知")
     template.set("mental_log_hint", build_mental_log_hint())
     for key, value in (extra_vars or {}).items():
         template.set(key, value)
@@ -131,49 +132,45 @@ async def render_initial_context(
     ]
     | None = None,
 ) -> tuple[list[LLMPayload], list[LLMPayload], list[LLMPayload], bool]:
-    """渲染 ``execute()`` 启动所需的初始 payload。
-
-    分别返回稳定系统提示词、动态背景与从持久快照恢复的原话链。
-    动态背景仅供发送视图使用，不进入持久主链。
+    """优先恢复完整快照，无快照时仅在初始化补充一次历史。
 
     Args:
         chat_stream: 当前聊天流。
         plan: 初始上下文规划结果。
-        mental_log: 会话心理活动流，和框架历史消息共同构建时间线。
+        mental_log: 会话心理活动流，由会话及日记流程独立维护。
         serialized_context_snapshot: 唯一持久 transcript 快照。
         build_system_prompt_fn: 系统提示词构建器，默认用本模块实现。
 
     Returns:
-        tuple: ``(system_payloads, background_payloads, history_payloads, has_history)``。
+        tuple: ``(system_payloads, empty_background, history_payloads, has_history)``。
     """
+    restored_payloads = deserialize_snapshot(serialized_context_snapshot)
+    if restored_payloads:
+        if any(payload.role == ROLE.SYSTEM for payload in restored_payloads):
+            return [], [], restored_payloads, True
+        system_prompt_builder = build_system_prompt_fn or build_system_prompt
+        system_prompt = await system_prompt_builder(chat_stream, plan.system_extra_vars)
+        return [LLMPayload(ROLE.SYSTEM, Text(system_prompt))], [], restored_payloads, True
+
     system_prompt_builder = build_system_prompt_fn or build_system_prompt
     system_prompt = await system_prompt_builder(chat_stream, plan.system_extra_vars)
     system_payloads = [LLMPayload(ROLE.SYSTEM, Text(system_prompt))]
 
-    dynamic_parts: list[str] = [
-        _collect_payload_text(build_channel_payload(chat_stream))
-    ]
+    history_parts: list[str] = []
 
     summary_payload = build_history_summary_payload(chat_stream, plan.history_summary)
     if summary_payload is not None:
-        dynamic_parts.append(_collect_payload_text(summary_payload))
+        history_parts.append(_collect_payload_text(summary_payload))
 
-    history_text = build_fused_narrative(chat_stream, mental_log)
-    dynamic_parts.append(
-        history_text or _collect_payload_text(build_current_time_payload())
+    history_text = build_recent_chat_history(chat_stream, 0.0, float("inf"))
+    if history_text:
+        history_parts.append(f"[历史消息]\n{history_text}")
+    history_payloads = (
+        [LLMPayload(ROLE.USER, Text(SECTION_SEPARATOR.join(history_parts)))]
+        if history_parts else []
     )
-
-    dynamic_background = LLMPayload(
-        ROLE.USER,
-        Text(
-            f"{DYNAMIC_BACKGROUND_MARKER}\n\n"
-            f"{SECTION_SEPARATOR.join(dynamic_parts)}"
-        ),
-    )
-    restored_payloads = deserialize_snapshot(serialized_context_snapshot)
     return (
-        system_payloads, [dynamic_background], restored_payloads or [],
-        restored_payloads is not None,
+        system_payloads, [], history_payloads, False,
     )
 
 
@@ -200,7 +197,17 @@ def render_user_payload(
         content = Text(plan.user_text)
 
     user_payload = LLMPayload(ROLE.USER, content)  # type: ignore[arg-type]
-    extra_payload = render_turn_contributions(plan.contributions)
+    for contribution in plan.contributions:
+        if contribution.persist_with_user:
+            parts = (
+                [Text(contribution.content)]
+                if isinstance(contribution.content, str) else contribution.content
+            )
+            user_payload.content.extend(parts)
+    extra_payload = render_turn_contributions([
+        contribution for contribution in plan.contributions
+        if not contribution.persist_with_user
+    ])
     return user_payload, extra_payload
 
 
@@ -216,7 +223,8 @@ def render_turn_contributions(
         LLMPayload | None: 渲染结果；无有效内容时返回 ``None``。
     """
     valid_contributions = [
-        contribution for contribution in contributions if _has_content(contribution.content)
+        contribution for contribution in contributions
+        if not contribution.persist_with_user and _has_content(contribution.content)
     ]
     if not valid_contributions:
         return None

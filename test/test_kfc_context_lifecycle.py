@@ -29,7 +29,7 @@ from plugins.kokoro_flow_chatter.context.sources.plugin_source import (  # noqa:
 )
 from plugins.kokoro_flow_chatter.context.types import InitialContextPlan  # noqa: E402
 from plugins.kokoro_flow_chatter.config import KFCConfig  # noqa: E402
-from plugins.kokoro_flow_chatter.context_budget import KFCContextManager
+from plugins.kokoro_flow_chatter.context_budget import KFCContextManager  # noqa: E402
 from plugins.kokoro_flow_chatter.handlers.voice_call_history_handler import (  # noqa: E402
     VoiceCallHistoryHandler,
 )
@@ -47,13 +47,13 @@ from plugins.kokoro_flow_chatter.snapshot import (  # noqa: E402
     DYNAMIC_BACKGROUND_MARKER,
     capture_snapshot,
     deserialize_snapshot,
+    serialize_payloads,
 )
 from plugins.kokoro_flow_chatter.runtime.request_view import (  # noqa: E402
     _without_transient_payloads,
     build_request_view,
 )
 from plugins.kokoro_flow_chatter.runtime import context_builder  # noqa: E402
-from plugins.kokoro_flow_chatter.runtime.summary_sync import SummarySynchronizer  # noqa: E402
 from src.app.plugin_system.types import (  # noqa: E402
     Content,
     Image,
@@ -500,22 +500,19 @@ async def test_corrupt_state_preserves_independent_context(
     assert context_path.exists()
 
 
-def test_diary_hot_update_targets_dynamic_background_only() -> None:
-    """后台日记只能写进动态背景，不能污染真实用户消息。"""
+@pytest.mark.asyncio
+async def test_diary_update_does_not_rewrite_existing_context() -> None:
+    """后台日记更新后，已有快照中的真实上下文不重新拼接摘要。"""
     real_user = LLMPayload(ROLE.USER, Text("真实原话"))
-    manager = KFCContextManager()
-    response = SimpleNamespace(payloads=[real_user], context_manager=manager)
     stream = SimpleNamespace(stream_name="对方")
-    sync = SummarySynchronizer("")
-    assert not sync.sync_if_changed(response, stream, "我记得这件事")
-    assert _text(real_user) == "真实原话"
-
-    background = LLMPayload(ROLE.USER, Text(
-        f"{DYNAMIC_BACKGROUND_MARKER}\n\n[当前通道参数]\n\n---\n\n当前时间：现在"
-    ))
-    manager.background_payloads.append(background)
-    assert sync.sync_if_changed(response, stream, "我记得这件事")
-    assert "我记得这件事" in _text(background)
+    snapshot = capture_snapshot([LLMPayload(ROLE.SYSTEM, Text("system")), real_user])
+    system, background, history, restored = await render_initial_context(
+        chat_stream=stream, plan=InitialContextPlan(history_summary="更新后的摘要"),
+        mental_log=None, serialized_context_snapshot=snapshot,
+    )
+    assert system == background == []
+    assert restored
+    assert history == [LLMPayload(ROLE.SYSTEM, Text("system")), real_user]
     assert _text(real_user) == "真实原话"
 
 
@@ -652,10 +649,10 @@ def _render_snapshot_for_test(
 
 
 def test_dynamic_background_and_transients_do_not_enter_snapshot() -> None:
-    """通道、摘要、叙事、last-mile 和 retry 都不能被捕获为历史。"""
+    """普通请求没有背景，稳定系统提示持久保存，纠正提示不入历史。"""
     background_text = (
         f"{DYNAMIC_BACKGROUND_MARKER}\n\n"
-        "[当前通道参数]\n\n---\n\n【近期记忆】长期摘要\n\n---\n\n融合叙事"
+        "【近期记忆】长期摘要\n\n---\n\n融合叙事"
     )
     payloads = [
         LLMPayload(ROLE.SYSTEM, Text("稳定系统规则")),
@@ -664,17 +661,14 @@ def test_dynamic_background_and_transients_do_not_enter_snapshot() -> None:
     ]
     snapshot = capture_snapshot(payloads)
     assert snapshot is not None
-    response = SimpleNamespace(
-        payloads=payloads,
-        context_manager=KFCContextManager(background_payloads=[
-            LLMPayload(ROLE.USER, Text(background_text))
-        ]),
-    )
+    response = SimpleNamespace(payloads=payloads, context_manager=KFCContextManager())
     view = build_request_view(response)
-    assert "当前通道参数" in str(view.payloads)
+    assert view.payloads == payloads
+    assert view.transient_payloads == []
+    assert background_text not in str(view.payloads)
     text = str(snapshot)
-    assert "稳定系统规则" not in text
-    for forbidden in ("当前通道参数", "长期摘要", "融合叙事"):
+    assert "稳定系统规则" in text
+    for forbidden in ("长期摘要", "融合叙事"):
         assert forbidden not in text
 
     source = [LLMPayload(ROLE.USER, Text("真实用户输入"))]
@@ -818,6 +812,186 @@ def test_legacy_image_quota_config_is_removed() -> None:
     from plugins.kokoro_flow_chatter.config import KFCConfig
 
     assert "max_images_per_payload" not in KFCConfig.GeneralSection.model_fields
+
+
+def test_transient_cleanup_survives_user_replacement() -> None:
+    """人物印象重建临时 User 外层对象后，回写链仍不含临时输入。"""
+    original = LLMPayload(ROLE.USER, Text("original-input"))
+    transient = LLMPayload(ROLE.USER, Text("temporary-call-instruction"))
+    rebuilt = LLMPayload(ROLE.USER, [Text("persona-reminder"), *transient.content])
+    result = _without_transient_payloads(
+        [original, rebuilt, LLMPayload(ROLE.ASSISTANT, Text("reply"))],
+        source_payloads=[original], transient_payloads=[transient],
+    )
+    assert [_text(payload) for payload in result] == ["original-input", "reply"]
+
+
+@pytest.mark.asyncio
+async def test_offline_outbound_prefix_survives_followup_retry_and_disk_reload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """实际 SDK 入参保留旧前缀，临时 User 被重建后也不会污染落盘链。"""
+    from copy import deepcopy
+    from typing import Any
+
+    from plugins.kokoro_flow_chatter.context.planner import plan_user_turn
+    from plugins.kokoro_flow_chatter.context.renderer import render_user_payload
+    from src.app.plugin_system.api import event_api
+    from src.app.plugin_system.api.event_api import EventDecision
+    from src.app.plugin_system.types import EventType, LLMRequest, ToolRegistry
+    from src.core.managers import event_manager
+    from src.core.prompt import SystemReminderStore
+    from src.kernel.event import EventBus
+    from src.kernel.llm.exceptions import LLMRateLimitError
+    from src.kernel.llm.model_client import openai_client
+
+    class SyntheticTool:
+        """提供确定性的离线工具声明。"""
+
+        @staticmethod
+        def to_schema() -> dict[str, Any]:
+            """返回无需执行外部服务的 schema。"""
+            return {"type": "function", "function": {"name": "synthetic_tool", "parameters": {"type": "object"}}}
+
+    bus = EventBus("kfc-prefix-offline")
+    monkeypatch.setattr("src.kernel.event.get_event_bus", lambda: bus)
+    monkeypatch.setattr(event_manager, "get_event_bus", lambda: bus)
+    manager = event_manager.EventManager()
+    monkeypatch.setattr(event_api, "get_event_manager", lambda: manager)
+    store = SystemReminderStore()
+    monkeypatch.setattr("src.core.prompt.get_system_reminder_store", lambda: store)
+    monkeypatch.setattr(session_module, "_STORAGE_DIR", str(tmp_path / "sessions"))
+    store.set("actor", "example-guide", "stable-guide", insert_type="fixed")
+    store.set("actor", "example-persona", "persona-one", insert_type="fixed")
+    recall: list[str] = []
+    persona = ["persona-one"]
+
+    async def contribute(event: str, params: dict[str, Any]) -> tuple[EventDecision, dict[str, Any]]:
+        """独立贡献者仅通过通用事件声明本轮持久内容。"""
+        if params["values"]["content"] and recall:
+            params["context_contributions"].append({
+                "source": "example.recall", "owner": "notice",
+                "content": [Text(recall.pop(0))], "persist_with_user": True,
+            })
+        return EventDecision.SUCCESS, params
+
+    async def rebuild_users(event: str, params: dict[str, Any]) -> tuple[EventDecision, dict[str, Any]]:
+        """模拟人物印象刷新替换 User 对象，同时保留其真实内容段。"""
+        payloads = params["payloads"]
+        for index, payload in enumerate(payloads):
+            if payload.role != ROLE.USER:
+                continue
+            parts = [part for part in payload.content if not (
+                isinstance(part, Text) and part.text.startswith("<system_reminder>\n[example-persona]\n")
+            )]
+            if index == next(position for position, candidate in enumerate(payloads) if candidate.role == ROLE.USER):
+                store.set("actor", "example-persona", persona[0], insert_type="fixed")
+                parts.insert(0, Text(f"<system_reminder>\n[example-persona]\n{persona[0]}\n</system_reminder>"))
+            payloads[index] = LLMPayload(ROLE.USER, parts)
+        return EventDecision.SUCCESS, params
+
+    bus.subscribe(EventType.ON_PROMPT_BUILD, contribute)
+    bus.subscribe(EventType.BEFORE_LLM_REQUEST, rebuild_users)
+    outbound: list[dict[str, Any]] = []
+    fail_next = [False]
+
+    async def create(**params: Any) -> SimpleNamespace:
+        """记录真实 OpenAI 转换后的入参，不创建 HTTP 请求。"""
+        outbound.append(deepcopy(params))
+        if fail_next[0]:
+            fail_next[0] = False
+            raise LLMRateLimitError("synthetic-rate-limit")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="offline-reply"))], usage=None)
+
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(openai_client.OpenAIChatClient, "_get_client", lambda *args, **kwargs: sdk)
+    monkeypatch.setattr(openai_client, "log_provider_request_body", lambda *args, **kwargs: None)
+    models = [{
+        "api_provider": "offline", "base_url": "https://example.invalid/v1",
+        "api_key": "test-only", "model_identifier": "synthetic-model", "client_type": "openai",
+        "max_context": 100000, "max_tokens": 32, "max_retry": 1,
+        "retry_interval": 0, "timeout": 0, "price_in": 0, "price_out": 0,
+        "cache_hit_price_in": 0, "temperature": 0, "extra_params": {},
+    }]
+
+    async def system_prompt(*args: Any) -> str:
+        """提供稳定的合成系统提示。"""
+        return "synthetic-system"
+
+    async def inject_tools(request: LLMRequest) -> ToolRegistry:
+        """注册执行映射时只使用合成声明。"""
+        request.add_payload(LLMPayload(ROLE.TOOL, SyntheticTool))
+        return ToolRegistry()
+
+    monkeypatch.setattr("plugins.kokoro_flow_chatter.context.renderer.build_system_prompt", system_prompt)
+    monkeypatch.setattr(context_builder, "create_llm_request", lambda model_set, name, **kwargs: LLMRequest(
+        model_set=model_set, request_name=name, context_manager=kwargs["context_manager"],
+        meta_data={"stream_id": kwargs["stream_id"]}, enable_metrics=False,
+    ))
+    sessions = KFCSessionStore()
+    session = KFCSession(user_id="synthetic-user", stream_id="synthetic-stream", platform="example")
+    stream = SimpleNamespace(
+        stream_id=session.stream_id, stream_name="example", platform="example",
+        chat_type="private", bot_id="bot", bot_nickname="example",
+        context=SimpleNamespace(history_messages=[]),
+    )
+    chatter = SimpleNamespace(stream_id=session.stream_id, inject_usables=inject_tools, save_session=sessions.save)
+    request, _ = await context_builder.build_initial_request(chatter, stream, KFCConfig(), session, models)
+
+    async def append_input(response: Any, text: str) -> None:
+        """使用真实规划和渲染，将声明的持久段附到输入末尾。"""
+        plan = await plan_user_turn(formatted_unreads=text, stream_id=session.stream_id)
+        user, transient = render_user_payload(plan)
+        assert transient is None
+        user.content.insert(1, Image("aGVsbG8="))
+        response.add_payload(user)
+
+    previous: list[dict[str, Any]] = []
+    flashback = "<system_reminder>\n[engram_memory_flashback_example]\noriginal-body\n</system_reminder>"
+    for turn in range(3):
+        if turn == 1:
+            recall.append(flashback)
+        await append_input(request, f"synthetic-input-{turn}")
+        fail_next[0] = turn == 2
+        request = await build_request_view(request).send()
+        current = outbound[-1]["messages"]
+        assert current[:len(previous)] == previous
+        previous = deepcopy(current)
+        if turn == 2:
+            assert outbound[-2]["messages"] == current
+    assert str(request.payloads).count("original-body") == 1
+    recall_wire = next(message for message in previous if "synthetic-input-1" in str(message))
+    assert recall_wire["content"][-1]["text"] == flashback
+    request.add_payload(LLMPayload(ROLE.ASSISTANT, ToolCall("call", "synthetic_tool", {})))
+    request.add_payload(LLMPayload(ROLE.TOOL_RESULT, ToolResult({"done": True}, call_id="call", attachments=(Image("aGVsbG8="),))))
+    request = await build_request_view(request, [LLMPayload(ROLE.USER, Text("temporary-call-instruction"))]).send()
+    assert outbound[-1]["messages"][:len(previous)] == previous
+    tool_prefix = deepcopy(outbound[-1]["messages"][:-1])
+    assert "temporary-call-instruction" not in str(request.payloads)
+    assert str(request.payloads).count("original-body") == 1
+    session.context_snapshot = capture_snapshot(request.payloads)
+    session.completed_context_length = len(session.context_snapshot or [])
+    await sessions.save(session)
+    loaded = await KFCSessionStore().get(session.stream_id)
+    assert loaded is not None
+    before_reload = serialize_payloads(request.payloads)
+    restored, _ = await context_builder.build_initial_request(chatter, stream, KFCConfig(), loaded, models)
+    assert serialize_payloads(restored.payloads) == before_reload
+    await append_input(restored, "after-reload")
+    restored = await build_request_view(restored).send()
+    resumed_messages = outbound[-1]["messages"]
+    assert resumed_messages[:len(previous)] == previous
+    assert resumed_messages[:len(tool_prefix)] == tool_prefix
+    assert outbound[-1]["tools"] == outbound[0]["tools"]
+    assert str(restored.payloads).count("original-body") == 1
+    persona[0] = "persona-two"
+    await append_input(restored, "after-persona-refresh")
+    restored = await build_request_view(restored, [LLMPayload(ROLE.USER, Text("temporary-correction"))]).send()
+    final = serialize_payloads(restored.payloads)
+    assert "persona-two" in str(final)
+    assert "temporary-correction" not in str(final)
+    assert "【动态背景】" not in str(final)
+    assert str(final).count("original-body") == 1
 
 
 @pytest.mark.asyncio

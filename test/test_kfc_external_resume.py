@@ -44,9 +44,13 @@ class _Response:
         self.payloads: list[LLMPayload] = []
         self.meta_data: dict[str, Any] = {}
 
-    def add_payload(self, payload: LLMPayload) -> None:
-        """追加一条持久 payload。"""
-        self.payloads.append(payload)
+    def add_payload(self, payload: LLMPayload, position: int | None = None) -> None:
+        """使用真实上下文管理器追加 payload 并保留显式输入边界。"""
+        from src.app.plugin_system.types import LLMContextManager
+
+        self.payloads = LLMContextManager().add_payload(
+            self.payloads, payload, position=position,
+        )
 
 
 class _TimeoutService:

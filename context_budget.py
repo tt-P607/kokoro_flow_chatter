@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from src.app.plugin_system.api.llm_api import LLMContextManager
@@ -38,9 +38,6 @@ def should_rotate(payloads: list[LLMPayload], model_set: Any) -> bool:
 @dataclass(slots=True)
 class KFCContextManager(LLMContextManager):
     """保留框架 reminder 与结构校验，但禁止请求层静默裁剪。"""
-
-    background_payloads: list[LLMPayload] = field(default_factory=list)
-    """仅发送视图使用的动态背景，不属于持久对话链。"""
 
     def add_payload(
         self,
