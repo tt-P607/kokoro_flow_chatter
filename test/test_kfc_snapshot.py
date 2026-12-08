@@ -117,6 +117,46 @@ def test_serialize_preserves_system_reminder_in_user() -> None:
     assert text == "<system_reminder>\n提示内容\n</system_reminder>\n真实内容"
 
 
+def test_snapshot_drops_transient_text_but_keeps_mixed_user_content() -> None:
+    """临时 Text 不入快照，普通文本与媒体仍按原顺序保留。"""
+    payloads = [
+        LLMPayload(
+            ROLE.USER,
+            [
+                Text("正文"),
+                Text("本轮临时提醒", transient=True),
+                Image("aGVsbG8="),
+                Text("正文尾部"),
+            ],
+        )
+    ]
+
+    snapshot = capture_snapshot(payloads)
+    assert snapshot == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "正文"},
+                {"type": "image", "data": "aGVsbG8=", "mime_type": "image/png"},
+                {"type": "text", "text": "正文尾部"},
+            ],
+        }
+    ]
+    restored = deserialize_snapshot(snapshot)
+    assert restored is not None
+    assert [
+        (type(part), getattr(part, "text", getattr(part, "value", None)))
+        for part in restored[0].content
+    ] == [
+        (Text, "正文"),
+        (Image, "aGVsbG8="),
+        (Text, "正文尾部"),
+    ]
+    assert all(
+        not part.transient for part in restored[0].content if isinstance(part, Text)
+    )
+
+
 def test_legacy_background_deduplication_keeps_mixed_content() -> None:
     """六份相同旧背景只留一份，混合内容、媒体及闪回不被删除。"""
     background = Text("【动态背景】\n\n以下为融合了聊天记录与你内心活动的时间线：\n[2026-01-01 12:00:00] 用户说：旧消息")

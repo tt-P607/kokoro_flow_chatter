@@ -84,19 +84,26 @@ async def test_complete_voice_reply_uses_one_framework_call_without_typing_delay
     monkeypatch.setattr(decision_executor, "logger", SimpleNamespace(info=Mock(), debug=Mock(), warning=warning))
     segments = ["第一段正文。", "第二段正文。", "第三段正文。", "第四段正文。"]
     text = "\n".join(segments)
+    tts_params = {
+        "model_id": "voice-a", "model_weight": 0.0,
+        "instruction": "speak softly",
+        "lora_effects": [{"effect_id": "effect-a", "weight": 0.4}],
+    }
     config = KFCConfig()
     config.reply.typing_chars_per_sec = 0
     response = SimpleNamespace(payloads=[], add_payload=Mock())
     draft = build_decision_draft([
         ToolCall(
             name="action-kfc_voice_reply", id="voice-round",
-            args={"content": segments if list_content else text, "voice_style": "warm"},
+            args={"content": segments if list_content else text, "voice_style": "warm", **tts_params},
         )
     ])
 
-    async def send_voice(content: str, voice_style: str) -> tuple[bool, str]:
+    async def send_voice(
+        content: str, voice_style: str, params: dict[str, Any]
+    ) -> tuple[bool, str]:
         """串起实际 Chatter 回复方法与分段执行器。"""
-        return await chatter.send_voice_reply(content, voice_style, trigger)
+        return await chatter.send_voice_reply(content, voice_style, trigger, **params)
 
     result = await decision_executor.execute_decision_draft(
         draft, response, usable_map=cast(Any, {}), trigger_msg=trigger, config=config,
@@ -106,7 +113,7 @@ async def test_complete_voice_reply_uses_one_framework_call_without_typing_delay
     )
 
     speak.assert_awaited_once_with(
-        "stream-1", text, voice_style="warm", trace_id="voice-round"
+        "stream-1", text, voice_style="warm", trace_id="voice-round", **tts_params
     )
     receipt = "通话语音已完成发送" if playback_success else "通话语音未确认完成发送"
     assert normalized_results == [(playback_success, receipt)]
@@ -142,6 +149,34 @@ def test_voice_action_is_registered_at_kfc_initialization() -> None:
         "max_wait_seconds",
         "mood",
     } <= set(required)
+
+
+def test_voice_action_uses_current_service_parameter_guides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """通话工具直接使用服务参数说明，不保存提供方提示词副本。"""
+    speech_parameters = {
+        "properties": {
+            "model_id": {"type": "string", "enum": ["voice-a", "voice-b"]},
+            "instruction": {"type": "string", "description": "provider guide"},
+            "model_weight": {"type": "number", "minimum": 0},
+            "lora_effects": {"type": "array", "items": {"type": "object"}},
+            "style": {"type": "string", "enum": ["default", "warm"]},
+        },
+        "required": [],
+    }
+    monkeypatch.setattr(
+        reply_module, "get_service",
+        lambda _: SimpleNamespace(get_speech_parameters=lambda: speech_parameters),
+    )
+    parameters = KFCVoiceReplyAction.to_schema()["function"]["parameters"]
+    assert parameters["properties"]["voice_style"]["enum"] == ["default", "warm"]
+    assert "style" not in parameters["properties"]
+    for name in ("model_id", "instruction", "model_weight", "lora_effects"):
+        assert parameters["properties"][name] == speech_parameters["properties"][name]
+    speech_parameters["properties"]["instruction"]["description"] = "updated provider guide"
+    refreshed = KFCVoiceReplyAction.to_schema()["function"]["parameters"]
+    assert refreshed["properties"]["instruction"]["description"] == "updated provider guide"
 
 
 @pytest.mark.asyncio
@@ -273,8 +308,10 @@ def test_voice_audio_bypasses_image_switch_without_changing_image_behavior() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("template_name", ["breeze_tts_plugin.speech_rules", "provider.speech_rules"])
 async def test_voice_context_is_request_only_and_describes_input_mode(
     monkeypatch: pytest.MonkeyPatch,
+    template_name: str,
 ) -> None:
     """当前通话上下文仅描述输入和 KFC 播音方式，不构成固定分析要求。"""
     service = SimpleNamespace(
@@ -284,6 +321,7 @@ async def test_voice_context_is_request_only_and_describes_input_mode(
             "input_mode": "multimodal",
         },
         get_speech_options=lambda: {"styles": ["warm"], "default_style": "warm"},
+        get_speech_rules_template_name=lambda: template_name,
     )
     monkeypatch.setattr(
         "src.app.plugin_system.api.service_api.get_service",
@@ -292,7 +330,7 @@ async def test_voice_context_is_request_only_and_describes_input_mode(
     template = SimpleNamespace(set=Mock(), build=AsyncMock(return_value="共享朗读规则"))
     monkeypatch.setattr(
         "src.app.plugin_system.api.prompt_api.get_template",
-        lambda name: template if name == "tts_voice_plugin-neo.speech_rules" else None,
+        lambda name: template if name == template_name else None,
     )
 
     payload = await _with_voice_call_context(None, "stream-1")
@@ -324,11 +362,17 @@ def test_speech_rule_declaration_tracks_current_call(
     chatter = object.__new__(KokoroFlowChatter)
     chatter.stream_id = "stream-1"
     state = {"stream_id": "stream-1", "phase": "connected"}
-    service = SimpleNamespace(get_state=lambda stream_id: state)
+    template = ["breeze_tts_plugin.speech_rules"]
+    service = SimpleNamespace(
+        get_state=lambda stream_id: state,
+        get_speech_rules_template_name=lambda: template[0],
+    )
     monkeypatch.setattr(
         "src.app.plugin_system.api.service_api.get_service", lambda signature: service
     )
-    assert chatter.speech_rules_template_name == "tts_voice_plugin-neo.speech_rules"
+    assert chatter.speech_rules_template_name == "breeze_tts_plugin.speech_rules"
+    template[0] = "provider.speech_rules"
+    assert chatter.speech_rules_template_name == "provider.speech_rules"
     state["phase"] = "ended"
     assert chatter.speech_rules_template_name is None
     state.update(stream_id="other", phase="connected")

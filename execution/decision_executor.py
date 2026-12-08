@@ -42,8 +42,8 @@ logger = get_logger("kfc_execution")
 ExecuteReplyFn = Callable[[str, "KFCConfig", Any | None, str], Awaitable[bool]]
 """发送单段回复的回调：``(文本, 配置, 触发消息, 引用消息 ID) -> 是否成功``。"""
 
-ExecuteVoiceReplyFn = Callable[[str, str], Awaitable[tuple[bool, str]]]
-"""发送完整通话语音的回调：``(正文, voice_style) -> (是否成功, 真实回执)``。"""
+ExecuteVoiceReplyFn = Callable[[str, str, dict[str, Any]], Awaitable[tuple[bool, str]]]
+"""发送完整通话语音的回调：``(正文, voice_style, TTS 参数) -> (是否成功, 真实回执)``。"""
 
 RunToolCallFn = Callable[
     [list[Any], Any, Any, Any | None], Awaitable[list[tuple[bool, bool]]]
@@ -342,9 +342,12 @@ async def execute_decision_draft(
 
         for draft_call in draft.calls:
             args = dict(draft_call.args)
-            reason = args.pop("reason", "未提供原因")
+            reason = str(args.pop("reason", "") or "").strip()
             normalized_name = draft_call.normalized_name
-            logger.info(f"LLM 调用 {draft_call.raw_name}，原因: {reason}")
+            if reason:
+                logger.info(f"LLM 调用 {draft_call.raw_name}，原因: {reason}")
+            else:
+                logger.info(f"LLM 调用 {draft_call.raw_name}")
 
             if normalized_name in {KFC_REPLY, KFC_VOICE_REPLY}:
                 if normalized_name in processed_reply_types:
@@ -379,7 +382,13 @@ async def execute_decision_draft(
                     else:
                         token = VOICE_REPLY_TRACE.set(draft_call.call_id)
                         try:
-                            send_ok, send_receipt = await execute_voice_reply_fn(content, voice_style)
+                            tts_params = {
+                                key: value for key, value in args.items()
+                                if key != "content" and key not in _METADATA_FIELDS
+                            }
+                            send_ok, send_receipt = await execute_voice_reply_fn(
+                                content, voice_style, tts_params
+                            )
                         finally:
                             VOICE_REPLY_TRACE.reset(token)
                         if not send_ok:

@@ -227,7 +227,7 @@ async def _prepare_new_messages(
         unread_msgs=unread_msgs,
         request_only_payload=_build_external_resume_payload(external_resume),
         extra_payload=extra_payload,
-        persistent_user_payload=user_payload,
+        persistent_user_payload=response.payloads[-1],
         external_resume_request_marker=request_marker,
         external_resume_source=(
             str(external_resume.source) if external_resume is not None else ""
@@ -300,7 +300,7 @@ async def _with_voice_call_context(
         return payload
     from src.app.plugin_system.api import prompt_api
 
-    template_name = "tts_voice_plugin-neo.speech_rules"
+    template_name = service.get_speech_rules_template_name()
     speech_template = prompt_api.get_template(template_name)
     if speech_template is None:
         raise RuntimeError(f"公共语音模板未注册：{template_name}")
@@ -308,6 +308,10 @@ async def _with_voice_call_context(
     speech_rules = await speech_template.build(strict=True)
     options = service.get_speech_options()
     styles = "、".join(str(style) for style in options["styles"])
+    style_context = (
+        f"\nvoice_style 可选：{styles}；默认：{options['default_style']}。"
+        if styles else "\n未显式选择参考时使用 TTS 服务默认参考。"
+    )
     mode = str(state.get("input_mode") or "unknown")
     context = (
         "当前正在语音通话，输入方式为"
@@ -319,7 +323,7 @@ async def _with_voice_call_context(
         "一次提交并实时流式播音，不按句拆分或模拟打字等待。"
         "文本消息仍可使用 content 列表分段发送。"
         "不要使用普通语音条动作替代电话播音。"
-        f"\nvoice_style 可选：{styles}；默认：{options['default_style']}。"
+        f"{style_context}"
         f"\n以下朗读规则仅适用于通话语音回复：\n{speech_rules}"
     )
     previous = _extract_text(payload) if payload is not None else ""

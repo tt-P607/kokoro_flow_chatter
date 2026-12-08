@@ -112,7 +112,7 @@ class KFCPlugin(BasePlugin):
             self._proactive_schedule_id = None
             ScheduleProactiveAction.set_guidance("")
 
-        cancelled = SummaryService.cancel_all()
+        cancelled = await SummaryService.shutdown()
         if cancelled:
             logger.info(f"已取消 {cancelled} 个摘要压缩任务")
         logger.info("KFC 插件运行时资源已清理")

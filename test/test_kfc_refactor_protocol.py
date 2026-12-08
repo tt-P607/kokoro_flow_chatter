@@ -603,7 +603,9 @@ async def test_executor_routes_voice_reply_as_kfc_control_and_preserves_failure_
     async def _execute_voice_reply(
         content: str,
         voice_style: str,
+        tts_params: dict[str, Any],
     ) -> tuple[bool, str]:
+        assert tts_params == {}
         spoken.append((content, voice_style))
         return False, "服务返回：通话已结束"
 
@@ -665,6 +667,7 @@ async def test_executor_preserves_voice_success_receipt() -> None:
     async def _execute_voice_reply(
         _content: str,
         _voice_style: str,
+        _tts_params: dict[str, Any],
     ) -> tuple[bool, str]:
         return True, "通话语音已排空"
 
@@ -721,7 +724,9 @@ async def test_executor_keeps_text_and_voice_replies_independent(
         sent.append((KFC_REPLY, content, reply_to))
         return True
 
-    async def execute_call_reply(content: str, voice_style: str) -> tuple[bool, str]:
+    async def execute_call_reply(
+        content: str, voice_style: str, _tts_params: dict[str, Any]
+    ) -> tuple[bool, str]:
         sent.append((KFC_VOICE_REPLY, content, voice_style))
         return voice_success, voice_receipt
 

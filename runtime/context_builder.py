@@ -57,6 +57,8 @@ async def build_initial_request(
     config: KFCConfig,
     session: KFCSession,
     model_set: Any,
+    *,
+    persist_snapshot: bool = True,
 ) -> tuple[Any, ToolRegistry]:
     """构建初始 LLM 请求并注册可用工具。
 
@@ -66,6 +68,7 @@ async def build_initial_request(
         config: KFC 配置。
         session: 当前会话。
         model_set: 已解析的模型集。
+        persist_snapshot: 是否立即保存快照变更；轮换候选由调用方验证后统一提交。
 
     Returns:
         tuple: ``(request, usable_map)``。
@@ -95,7 +98,8 @@ async def build_initial_request(
     if session.context_snapshot and not has_history:
         session.context_snapshot = None
         session.completed_context_length = 0
-        await chatter.save_session(session)
+        if persist_snapshot:
+            await chatter.save_session(session)
     elif session.context_snapshot:
         logger.info(
             f"已从上下文快照恢复 {len(session.context_snapshot)} 条 transcript "
@@ -125,5 +129,6 @@ async def build_initial_request(
                 added_prefix = len(request.payloads) - len(history_payloads)
                 session.completed_context_length = len(completed) + added_prefix
             session.context_snapshot = snapshot
-            await chatter.save_session(session)
+            if persist_snapshot:
+                await chatter.save_session(session)
     return request, usable_map

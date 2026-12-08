@@ -60,8 +60,8 @@ class _SnapshotTool:
 def serialize_payloads(payloads: list[Any]) -> list[dict[str, Any]]:
     """把主链 payload 列表序列化为快照条目。
 
-    包含 SYSTEM / TOOL 稳定前缀，文本与提醒逐 part 原样转存，
-    保持角色与顺序。
+    包含 SYSTEM / TOOL 稳定前缀，普通文本与提醒逐 part 原样转存；
+    ``Text.transient`` 仅服务本轮发送，不进入快照，保持其余角色与顺序。
 
     Args:
         payloads: 主链 ``response.payloads``。
@@ -157,6 +157,8 @@ def _serialize_part(part: Any) -> dict[str, Any] | None:
     """把单个 content part 序列化为字典；不可识别时返回 ``None``。"""
     type_name = type(part).__name__
     if isinstance(part, Text):
+        if part.transient:
+            return None
         return {"type": "text", "text": part.text}
     if isinstance(part, ReasoningText):
         item: dict[str, Any] = {"type": "reasoning", "text": part.text}

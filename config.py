@@ -257,24 +257,9 @@ class KFCConfig(BaseConfig):
             ge=1,
             le=10000,
         )
-        compress_every_n_rounds: int = Field(
-            default=50,
-            description="日记更新至少需要的已完成对话轮数；0 禁用周期更新",
-            ge=0,
-            le=10000,
-        )
-        min_compress_interval_minutes: float = Field(
-            default=120.0,
-            description="两次日记更新之间的最短间隔（分钟），须同时满足轮数条件",
-            ge=0.0,
-            le=525600.0,
-        )
-        compress_model_task: str = Field(
-            default="actor",
-            description=(
-                "封存段日记压缩使用的 LLM 模型任务（对应 model.toml 中的 task）。"
-                "独立于主对话模型配置。"
-            ),
+        diary_enabled: bool = Field(
+            default=True,
+            description="上下文接近窗口上限时，是否使用主对话模型后台整理接续日记",
         )
 
 
@@ -328,7 +313,7 @@ class KFCConfig(BaseConfig):
         )
         show_response: bool = Field(
             default=True,
-            description="是否在日志中显示 LLM 响应的美化摘要",
+            description="是否在控制台以心流决策面板显示 LLM 思考、内心想法与调用动作",
         )
 
     general: GeneralSection = Field(default_factory=GeneralSection)

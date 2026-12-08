@@ -93,7 +93,7 @@ class KokoroFlowChatter(BaseChatter):
             and state.get("stream_id") == self.stream_id
             and state.get("phase") == "connected"
         ):
-            return "tts_voice_plugin-neo.speech_rules"
+            return cast(Any, service).get_speech_rules_template_name()
         return None
 
     # ── 框架契约 ──────────────────────────────────────────
@@ -293,6 +293,7 @@ class KokoroFlowChatter(BaseChatter):
         content: str,
         voice_style: str,
         trigger_msg: Message | None,
+        **tts_params: Any,
     ) -> tuple[bool, str]:
         """通过 KFC 专用动作发送完整通话语音并返回动作回执。"""
         if trigger_msg is None:
@@ -305,6 +306,7 @@ class KokoroFlowChatter(BaseChatter):
                 trigger_msg,
                 content=content,
                 voice_style=voice_style,
+                **tts_params,
             )
         except Exception as error:  # noqa: BLE001
             logger.warning(f"执行 KFCVoiceReplyAction 失败: {error}")

@@ -4,7 +4,7 @@
 
 - ``ProactiveService``：主动发起的预约管理与触发判定
 - ``TimeoutService``：等待超时的判定与状态推进
-- ``SummaryService``：近期记忆压缩的任务调度与去重
+- ``SummaryService``：窗口压力触发的后台日记整理与结果交接
 """
 
 from .proactive_service import (

@@ -146,6 +146,75 @@ def test_framework_request_keeps_media_payload_identity_for_pending_merge() -> N
 
 
 @pytest.mark.asyncio
+async def test_new_message_returns_manager_rebuilt_persistent_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """提醒重建 USER 外层后，persistent 引用仍指向主链最后一条 USER。"""
+    from plugins.kokoro_flow_chatter.config import KFCConfig
+    from plugins.kokoro_flow_chatter.context_budget import KFCContextManager
+    from plugins.kokoro_flow_chatter.runtime import turn_controller
+    from plugins.kokoro_flow_chatter.runtime.turn_controller import _prepare_new_messages
+    from plugins.kokoro_flow_chatter.session import KFCSession
+    from src.app.plugin_system.types import LLMPayload, ROLE, Text
+    from src.core.prompt import get_system_reminder_store, reset_system_reminder_store
+    from src.kernel.llm.context import ReminderSourceSpec
+    from src.kernel.llm.request import LLMRequest
+
+    reset_system_reminder_store()
+    try:
+        get_system_reminder_store().set("actor", "persona", "稳定提醒")
+        user_payload = LLMPayload(ROLE.USER, Text("真实输入"))
+        monkeypatch.setattr(
+            turn_controller,
+            "plan_user_turn",
+            AsyncMock(return_value=SimpleNamespace()),
+        )
+        monkeypatch.setattr(
+            turn_controller,
+            "render_user_payload",
+            lambda plan, media_items=None: (user_payload, None),
+        )
+        response = LLMRequest(
+            [],
+            context_manager=KFCContextManager(
+                reminder_sources=[ReminderSourceSpec(bucket="actor")]
+            ),
+        )
+        message = SimpleNamespace(
+            sender_id="user",
+            sender_name="用户",
+            processed_plain_text="真实输入",
+            content="真实输入",
+            message_id="message",
+            time=1,
+            extra={},
+        )
+        chatter = SimpleNamespace(
+            stream_id="stream",
+            platform="example",
+            extract_timestamp=lambda item: item.time,
+            format_message_line=lambda item, time_format: item.processed_plain_text,
+            record_reply_timing=lambda session: None,
+        )
+        result = await _prepare_new_messages(
+            chatter,
+            response,
+            SimpleNamespace(platform="example"),
+            KFCConfig(),
+            KFCSession(user_id="user", stream_id="stream"),
+            [message],
+        )
+
+        assert result.persistent_user_payload is response.payloads[-1]
+        assert result.persistent_user_payload is not user_payload
+        assert [part.text for part in response.payloads[-1].content if isinstance(part, Text)] == [
+            "[persona]\n稳定提醒", "真实输入"
+        ]
+    finally:
+        reset_system_reminder_store()
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_interruptions_send_one_wav_and_save_merged_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

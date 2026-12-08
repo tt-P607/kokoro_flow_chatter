@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -23,9 +23,7 @@ from plugins.kokoro_flow_chatter.runtime.guard_hook import (  # noqa: E402
     guard_available,
 )
 from plugins.kokoro_flow_chatter.runtime.orchestrator import (  # noqa: E402
-    _GUARD_MAX_RETRIES,
-    _LoopState,
-    _handle_guard_refusal,
+    _rollback_failed_assistant,
 )
 from src.app.plugin_system.types import (  # noqa: E402
     LLMPayload,
@@ -91,11 +89,6 @@ def _response(*, with_call: bool = True) -> _FakeResponse:
         message=_REFUSAL,
         call_list=[ToolCall(id="call-1", name="kfc_reply", args={})] if with_call else [],
     )
-
-
-def _state() -> _LoopState:
-    """构造一个未绑定摘要同步器的循环状态。"""
-    return _LoopState()
 
 
 def _config(**overrides: Any) -> KFCConfig:
@@ -191,18 +184,11 @@ async def test_check_passes_on_guard_error(monkeypatch: pytest.MonkeyPatch) -> N
 # ── 命中处理 ────────────────────────────────────────────────────────────
 
 
-def test_first_block_rolls_back_and_retries() -> None:
-    """首次命中：回滚到基线、清空输出字段并请求重试。"""
+def test_blocked_response_is_rolled_back() -> None:
+    """命中后回滚到基线并清空输出字段，交由统一的纠正流程处理。"""
     response = _response()
-    state = _state()
+    _rollback_failed_assistant(response, list(response.payloads[:1]))
 
-    retry = _handle_guard_refusal(
-        response, list(response.payloads[:1]), state, _EVIDENCE, from_tool_call=True
-    )
-
-    assert retry is True
-    assert state.guard_retry_count == 1
-    assert state.has_pending_tool_results is True
     assert len(response.payloads) == 1
     assert response.payloads[-1].role == ROLE.USER
     assert response.message == ""
@@ -210,57 +196,12 @@ def test_first_block_rolls_back_and_retries() -> None:
     assert response.call_list == []
 
 
-def test_blocks_exhaust_fixed_three_retries() -> None:
-    """固定三次重试后再次命中即收口，计数停在上限。"""
-    state = _state()
-
-    for _ in range(_GUARD_MAX_RETRIES):
-        response = _response()
-        assert (
-            _handle_guard_refusal(
-                response, list(response.payloads[:1]), state, _EVIDENCE, from_tool_call=True
-            )
-            is True
-        )
-    assert state.guard_retry_count == _GUARD_MAX_RETRIES
-
+def test_rollback_drops_blocked_tool_call_content() -> None:
+    """被拦的工具调用内容不会留在主链。"""
     response = _response()
-    assert (
-        _handle_guard_refusal(
-            response, list(response.payloads[:1]), state, _EVIDENCE, from_tool_call=True
-        )
-        is False
-    )
-    assert state.guard_retry_count == _GUARD_MAX_RETRIES
-    assert len(response.payloads) == 1
-    assert response.call_list == []
+    _rollback_failed_assistant(response, list(response.payloads[:1]))
 
-
-def test_block_clears_pending_plain_text_reminders() -> None:
-    """命中时一并清掉纯文本纠正提示，避免两种提示同时注入。"""
-    response = _response()
-    state = _state()
-    state.plain_text_reminders.append(LLMPayload(ROLE.USER, Text("提醒")))
-
-    _handle_guard_refusal(
-        response, list(response.payloads[:1]), state, _EVIDENCE, from_tool_call=True
-    )
-
-    assert state.plain_text_reminders == []
-
-
-def test_guard_retry_is_independent_from_plain_text_retry() -> None:
-    """守卫重试与纯文本重试使用独立计数。"""
-    response = _response()
-    state = _state()
-    state.plain_text_retry_count = 3
-
-    _handle_guard_refusal(
-        response, list(response.payloads[:1]), state, _EVIDENCE, from_tool_call=True
-    )
-
-    assert state.guard_retry_count == 1
-    assert state.plain_text_retry_count == 3
+    assert _REFUSAL not in repr(response.payloads)
 
 
 def _guard_module() -> Any:

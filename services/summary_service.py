@@ -1,38 +1,60 @@
-"""KFC 初始日记与封存段压缩的后台调度服务。"""
+"""上下文压力触发的后台日记任务与待交接结果。"""
 
 from __future__ import annotations
 
-import time
+import asyncio
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from src.app.plugin_system.api import task_api
 from src.app.plugin_system.api.log_api import get_logger
-from src.kernel.concurrency import get_task_manager
 
-from ..context.sources.history_source import build_recent_chat_history
-from ..diary_compressor import bootstrap_diary, compress_history
+from ..diary_compressor import SnapshotSummary, SummaryConfigurationError, summarize_snapshot
 
 if TYPE_CHECKING:
     from src.app.plugin_system.types import ChatStream
 
     from ..config import KFCConfig
-    from ..session import KFCSession, KFCSessionStore
+    from ..session import KFCSession
 
 logger = get_logger("kfc_summary")
 
-_PLUGIN_NAME = "kokoro_flow_chatter"
-_TASK_PURPOSE = "history_compression"
-_INITIAL_DIARY_DAYS = 3
+
+@dataclass
+class SummaryState:
+    """一批快照、来源版本、后台任务和尚未提交的日记。"""
+
+    session: KFCSession
+    snapshot: list[dict[str, Any]]
+    cutoff: int
+    history_summary: str
+    sealed_segments: list[list[dict[str, Any]]]
+    task_info: task_api.TaskInfo | None = None
+    summary: SnapshotSummary | None = None
+    failed: bool = False
+    permanent_error: bool = False
+    new_input_pending: bool = False
+
+    @property
+    def running(self) -> bool:
+        """后台任务是否尚未完成。"""
+        return self.task_info is not None and not self.task_info.is_done()
 
 
 class SummaryService:
-    """近期记忆压缩任务的调度、去重与取消。
+    """每流只运行一个整理任务，成功结果由主循环统一交接。"""
 
-    任务登记表为类级共享——压缩由无状态的模块函数完成，按流去重只需
-    一份全局映射，无需实例化。
-    """
+    _states: ClassVar[dict[str, SummaryState]] = {}
 
-    _task_ids: ClassVar[dict[str, str]] = {}
-    """``stream_id`` → 正在运行的压缩任务 ID。"""
+    @classmethod
+    def get(cls, session: KFCSession) -> SummaryState | None:
+        """读取当前会话的任务；重新加载的会话不接收旧任务结果。"""
+        state = cls._states.get(session.stream_id)
+        if state is not None and state.session is not session:
+            cls.discard(session.stream_id)
+            return None
+        return state
 
     @classmethod
     def maybe_schedule_compression(
@@ -40,103 +62,82 @@ class SummaryService:
         session: KFCSession,
         config: KFCConfig,
         chat_stream: ChatStream,
-        session_store: KFCSessionStore | None = None,
+        snapshot: list[dict[str, Any]],
+        cutoff: int,
+        model_set: Any,
+        *,
+        new_user_input: bool = False,
     ) -> bool:
-        """按会话状态决定是否调度初始日记或封存段压缩。
-
-        Args:
-            session: 当前会话。
-            config: KFC 配置。
-            chat_stream: 当前聊天流，压缩时用于构建系统提示词。
-            session_store: 会话存储；传入时压缩完成后立即持久化。
-
-        Returns:
-            bool: 是否成功调度了新任务。
-        """
-        stream_id = session.stream_id
-        if cls._has_running_task(stream_id):
-            logger.debug(f"流 {stream_id[:8]} 已有压缩任务在跑，跳过重复调度")
+        """预警后启动整理；失败批次只有新用户输入才能重新获得三次尝试。"""
+        if not config.prompt.diary_enabled or not cutoff:
             return False
-
-        if session.compression_paused:
-            return False
-        now = time.time()
-        if session.history_summary.strip() and (
-            config.prompt.compress_every_n_rounds <= 0
-            or session.compress_round_count < config.prompt.compress_every_n_rounds
-            or now - session.last_compress_at
-            < config.prompt.min_compress_interval_minutes * 60
-        ):
-            return False
-        initial_history = (
-            build_recent_chat_history(
-                chat_stream, now - _INITIAL_DIARY_DAYS * 86400, now
-            )
-            if not session.history_summary.strip()
-            else ""
+        previous = cls.get(session)
+        if previous is not None:
+            previous.new_input_pending |= new_user_input
+            if previous.running or previous.summary or previous.permanent_error:
+                return False
+            if not previous.new_input_pending:
+                return False
+        state = SummaryState(
+            session, deepcopy(snapshot), cutoff, session.history_summary,
+            deepcopy(session.sealed_segments),
         )
-        if not initial_history and not session.sealed_segments:
-            return False
-        if session_store is None:
-            raise ValueError("后台压缩需要会话存储以提交日记")
-        logger.info(f"开始处理日记：流 {stream_id[:8]}")
+        cls._states[session.stream_id] = state
 
         async def run_compression() -> None:
-            """执行压缩，并在任意退出路径上释放流级登记。"""
+            """只更新任务结果，生成期间不写盘、不持有会话锁。"""
             try:
-                if initial_history and not session.history_summary.strip():
-                    succeeded = await bootstrap_diary(
-                        session, config, chat_stream, initial_history,
-                        session_store=session_store,
-                    )
-                    if not succeeded:
-                        session.compression_paused = True
-                        return
-                elif session.sealed_segments:
-                    succeeded = await compress_history(
-                        session, config, chat_stream, session_store=session_store
-                    )
-                    if not succeeded:
-                        session.compression_paused = True
-            finally:
-                cls._task_ids.pop(stream_id, None)
+                state.summary = await summarize_snapshot(
+                    chat_stream, model_set, state.history_summary,
+                    state.snapshot, state.cutoff, state.sealed_segments,
+                )
+                state.failed = state.summary is None
+            except SummaryConfigurationError:
+                state.failed = True
+                state.permanent_error = True
+                logger.error("主模型认证或配置错误，暂停该流的自动整理")
+            except Exception as error:
+                state.failed = True
+                logger.error(f"后台整理未完成：{type(error).__name__}")
 
-        task_info = get_task_manager().create_task(
-            run_compression(),
-            name=f"kfc_compress_{stream_id}",
-            daemon=True,
-            metadata={
-                "plugin": _PLUGIN_NAME,
-                "purpose": _TASK_PURPOSE,
-                "stream_id": stream_id,
-            },
+        state.task_info = task_api.create_task(
+            run_compression(), name=f"kfc_compress_{session.stream_id}", daemon=True,
+            metadata={"plugin": "kokoro_flow_chatter", "purpose": "history_compression", "stream_id": session.stream_id},
         )
-        cls._task_ids[stream_id] = task_info.task_id
+        logger.info(f"窗口预警，开始后台整理：流 {session.stream_id[:8]}")
         return True
 
     @classmethod
-    def cancel_all(cls) -> int:
-        """取消所有仍在运行的压缩任务，返回取消数量。"""
-        task_manager = get_task_manager()
-        cancelled = sum(
-            1 for task_id in tuple(cls._task_ids.values())
-            if task_manager.cancel_task(task_id)
-        )
-        cls._task_ids.clear()
+    async def wait(cls, stream_id: str) -> None:
+        """硬预算前等待已有任务，取消调用者时不误取消共享整理任务。"""
+        state = cls._states.get(stream_id)
+        if state is not None and state.task_info is not None and state.task_info.task is not None:
+            await asyncio.shield(state.task_info.task)
+
+    @classmethod
+    async def shutdown(cls) -> int:
+        """取消并等待本服务任务退出，再释放插件运行时资源。"""
+        tasks = [state.task_info.task for state in cls._states.values()
+                 if state.task_info is not None and state.task_info.task is not None and state.running]
+        cancelled = cls.cancel_all()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                continue
         return cancelled
 
     @classmethod
-    def _has_running_task(cls, stream_id: str) -> bool:
-        """检查指定流是否已有未结束的压缩任务。"""
-        task_id = cls._task_ids.get(stream_id)
-        if task_id is None:
-            return False
-        try:
-            task_info: Any = get_task_manager().get_task(task_id)
-            if not task_info.is_done():
-                return True
-        except Exception:
-            # 任务已从管理器中移除，视为已结束
-            pass
-        cls._task_ids.pop(stream_id, None)
-        return False
+    def discard(cls, stream_id: str) -> None:
+        """交接、会话替换或卸载时清理本服务持有的任务。"""
+        state = cls._states.pop(stream_id, None)
+        if state is not None and state.running and state.task_info is not None:
+            task_api.cancel_task(state.task_info.task_id)
+
+    @classmethod
+    def cancel_all(cls) -> int:
+        """取消所有未完成任务并清除待交接结果。"""
+        cancelled = sum(state.running for state in cls._states.values())
+        for stream_id in tuple(cls._states):
+            cls.discard(stream_id)
+        return cancelled

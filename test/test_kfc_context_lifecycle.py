@@ -386,7 +386,7 @@ async def test_incomplete_context_cannot_silently_drop_tool_tail(
     )
     restarted.sealed_segments = []
     assert not SummaryService.maybe_schedule_compression(
-        restarted, KFCConfig(), recent_history
+        restarted, KFCConfig(), recent_history, restarted.context_snapshot or [], 0, [],
     )
 
 

@@ -18,6 +18,7 @@ if str(_ROOT) not in sys.path:
 
 from plugins.kokoro_flow_chatter import framework_compat  # noqa: E402
 from plugins.kokoro_flow_chatter.config import KFCConfig  # noqa: E402
+from plugins.kokoro_flow_chatter.diary_compressor import SnapshotSummary  # noqa: E402
 from plugins.kokoro_flow_chatter.plugin import KFCPlugin  # noqa: E402
 from plugins.kokoro_flow_chatter.services.summary_service import (  # noqa: E402
     SummaryService,
@@ -128,22 +129,20 @@ async def test_summary_service_deduplicates_stream_tasks(
 ) -> None:
     """同一聊天流只能同时存在一个摘要压缩任务。"""
 
-    from src.kernel.concurrency import get_task_manager
-
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def _fake_compress(*args: Any, **kwargs: Any) -> bool:
+    async def _fake_compress(*args: Any, **kwargs: Any) -> SnapshotSummary:
         _ = (args, kwargs)
         started.set()
         await release.wait()
-        return True
+        return SnapshotSummary("synthetic-diary", [])
 
     monkeypatch.setattr(
-        "plugins.kokoro_flow_chatter.services.summary_service.compress_history",
+        "plugins.kokoro_flow_chatter.services.summary_service.summarize_snapshot",
         _fake_compress,
     )
-    SummaryService._task_ids.clear()
+    monkeypatch.setattr(SummaryService, "_states", {})
     session = cast(
         Any,
         SimpleNamespace(
@@ -158,19 +157,25 @@ async def test_summary_service_deduplicates_stream_tasks(
         Any, SimpleNamespace(bot_id="bot", context=SimpleNamespace(history_messages=[]))
     )
 
-    first = SummaryService.maybe_schedule_compression(session, config, chat_stream, object())
+    first = SummaryService.maybe_schedule_compression(
+        session, config, chat_stream, session.sealed_segments[0], 1, [],
+    )
     await asyncio.wait_for(started.wait(), timeout=2)
-    second = SummaryService.maybe_schedule_compression(session, config, chat_stream, object())
+    second = SummaryService.maybe_schedule_compression(
+        session, config, chat_stream, session.sealed_segments[0], 1, [],
+    )
 
     assert first is True
     assert second is False
 
     session.sealed_segments.clear()
     release.set()
-    task_info = get_task_manager().get_task(SummaryService._task_ids["stream-1"])
-    assert task_info.task is not None
-    await task_info.task
-    assert "stream-1" not in SummaryService._task_ids
+    await SummaryService.wait("stream-1")
+    state = SummaryService.get(session)
+    assert state is not None and not state.running
+    assert state.summary == SnapshotSummary("synthetic-diary", [])
+    assert session.history_summary == ""
+    SummaryService.discard("stream-1")
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import uuid
 from contextvars import ContextVar
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, cast
 
 from src.app.plugin_system.api.log_api import get_logger
 from src.app.plugin_system.api.send_api import format_send_result, send_text_result
@@ -195,6 +195,7 @@ async def execute_voice_reply(
     voice_style: str,
     *,
     trace_id: str = "",
+    **tts_params: Any,
 ) -> tuple[bool, str]:
     """在当前已接通的 QQ 私聊通话中发送一段语音。
 
@@ -203,6 +204,7 @@ async def execute_voice_reply(
         content: 仅供朗读的正文。
         voice_style: 传给语音服务的风格选择参数。
         trace_id: 本次语音动作的关联标识，不包含正文。
+        tts_params: 由通话服务公开并交给合成提供方的参数。
 
     Returns:
         tuple[bool, str]: 发送状态和语音服务回执。
@@ -215,7 +217,7 @@ async def execute_voice_reply(
     ):
         return False, "仅支持当前 QQ 私聊通话，未发送"
 
-    service = get_service("anima_voice:service:voice_call")
+    service = cast(Any, get_service("anima_voice:service:voice_call"))
     if service is None:
         return False, "Anima Voice 通话服务不可用，未发送"
     state = service.get_state(stream_id)
@@ -232,6 +234,7 @@ async def execute_voice_reply(
             content,
             voice_style=voice_style,
             **({"trace_id": trace_id} if trace_id else {}),
+            **tts_params,
         )
     except Exception as error:  # noqa: BLE001
         logger.warning(f"通话语音发送失败: {error}")
@@ -259,8 +262,20 @@ class KFCVoiceReplyAction(BaseAction):
 
     @classmethod
     def to_schema(cls) -> dict:  # type: ignore[override]
-        """生成带必填 KFC 元数据的动作 schema。"""
-        return force_kfc_metadata_required(super().to_schema())
+        """读取通话服务的语音参数，保留必填 KFC 元数据。"""
+        schema = force_kfc_metadata_required(super().to_schema())
+        service = cast(Any, get_service("anima_voice:service:voice_call"))
+        if service is None:
+            return schema
+        speech_parameters = service.get_speech_parameters()
+        parameters = schema["function"]["parameters"]
+        for name, definition in speech_parameters["properties"].items():
+            parameters["properties"]["voice_style" if name == "style" else name] = definition
+        for name in speech_parameters.get("required", []):
+            parameter = "voice_style" if name == "style" else name
+            if parameter not in parameters["required"]:
+                parameters["required"].append(parameter)
+        return schema
 
     async def execute(
         self,
@@ -270,6 +285,7 @@ class KFCVoiceReplyAction(BaseAction):
         expected_reaction: Annotated[str, "你预期对方听到回复后的反应。"] = "",
         max_wait_seconds: Annotated[float, "你愿意等待对方回复的最长秒数。"] = 0.0,
         mood: Annotated[str, "你当前的心情。"] = "",
+        **tts_params: Any,
     ) -> tuple[bool, str]:
         """将完整正文一次提交到当前已接通的 QQ 私聊通话。"""
         _ = (thought, expected_reaction, max_wait_seconds, mood)
@@ -280,4 +296,6 @@ class KFCVoiceReplyAction(BaseAction):
         logger.info(
             f"KFC 语音回复：trace_id={trace_id}, text_chars={len(text)}"
         )
-        return await execute_voice_reply(self.chat_stream, text, voice_style, trace_id=trace_id)
+        return await execute_voice_reply(
+            self.chat_stream, text, voice_style, trace_id=trace_id, **tts_params
+        )

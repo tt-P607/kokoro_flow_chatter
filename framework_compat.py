@@ -1,13 +1,24 @@
 """KFC 对框架暂未公开运行时能力的集中兼容边界。
 
-本模块只封装 native multimodal 的流级识别跳过，以及主动发起冷启动时的
-流循环启动。公开插件 API 尚未覆盖这两项能力，因此调用方通过这里集中处理
-内部路径依赖，避免业务模块散落导入框架管理器。
+封装公开插件 API 尚未覆盖的流级识别跳过、流循环启动与 LLM 异常分类，
+集中处理内部路径依赖。
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+
+
+def is_llm_configuration_error(error: BaseException) -> bool:
+    """判断异常来源链中是否包含不可通过新消息恢复的认证或配置错误。"""
+    from src.kernel.llm.exceptions import LLMAuthenticationError, LLMConfigurationError
+
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, (LLMAuthenticationError, LLMConfigurationError)):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 def set_stream_recognition_skip(
@@ -79,6 +90,7 @@ async def start_stream_loop(stream_id: str) -> None:
 
 __all__ = [
     "clear_stream_recognition_skip",
+    "is_llm_configuration_error",
     "set_stream_recognition_skip",
     "start_stream_loop",
 ]
